@@ -358,7 +358,17 @@ uint32_t rd_client_screen_width(void) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         for (NSScreen *s in NSScreen.screens) w = MAX(w, s.frame.size.width * s.backingScaleFactor);
     });
+    NSInteger hw = [[NSUserDefaults standardUserDefaults] integerForKey:@"hwMaxWidth"];
+    if (hw > 0 && w > hw) w = hw;
     return (uint32_t)w;
+}
+
+static volatile int g_smaller;   // the GPU refused this size: reconnect asking for less
+
+int32_t rd_client_wants_smaller(void) {
+    int r = g_smaller;
+    g_smaller = 0;
+    return r;
 }
 
 void rd_client_status(const char *msg) {
@@ -438,6 +448,13 @@ static BOOL make_decoder(CMVideoFormatDescriptionRef fmt) {
         st = VTDecompressionSessionCreate(NULL, fmt, NULL, (__bridge CFDictionaryRef)out, &cb, &g_dec);
         if (st != noErr) return NO;
         set_decoder([NSString stringWithFormat:@" · процессор (%d)", (int)hwErr]);
+        // Older GPUs (a MacBook Pro 2015's) decode H.264 only up to 1920×1080: software decoding
+        // above that costs a core and the battery, so remember the limit and ask for it.
+        CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
+        if (dim.width > 1920) {
+            [[NSUserDefaults standardUserDefaults] setInteger:1920 forKey:@"hwMaxWidth"];
+            g_smaller = 1;
+        }
     }
     VTSessionSetProperty(g_dec, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     return YES;

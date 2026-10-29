@@ -19,6 +19,7 @@ extern "C" {
     fn rd_client_offline(msg: *const c_char);
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
+    fn rd_client_wants_smaller() -> i32;
     fn rd_client_set_size(w: u32, h: u32);
     fn rd_client_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize);
     fn rd_client_run();
@@ -43,7 +44,9 @@ fn offline(s: &str) {
 /// What went wrong, in words, from QUIC's and the OS's errors.
 fn why(e: &anyhow::Error) -> String {
     let m = format!("{e:#}");
-    if m.contains("display changed") {
+    if m.contains("smaller picture") {
+        "переключаюсь на разрешение, которое видеочип этого Mac декодирует сам".into()
+    } else if m.contains("display changed") {
         "на нём сменилось разрешение экрана".into()
     } else if m.contains("timed out") || m.contains("не отвечает") {
         "сервер не отвечает: он выключен, Mac спит или пропал интернет".into()
@@ -178,6 +181,9 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
             buf.resize(len, 0);
             video.read_exact(&mut buf).await?;
             frames += 1;
+            if unsafe { rd_client_wants_smaller() } != 0 {
+                bail!("smaller picture");
+            }
             bytes += len + 5;
             if hdr[0] != 1 {
                 continue;
