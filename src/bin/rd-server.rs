@@ -208,7 +208,9 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     })
     .await?;
     if rc != 0 {
-        send.write_all(&[0]).await?;
+        send.write_all(&[2]).await?;
+        let _ = send.finish();
+        tokio::time::sleep(Duration::from_millis(500)).await;
         bail!(if rc == -1 { "нет разрешения «Запись экрана»".to_string() } else { format!("захват экрана не запустился ({rc})") });
     }
     let mut hello = vec![1u8];

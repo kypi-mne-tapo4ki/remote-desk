@@ -45,7 +45,9 @@ fn offline(s: &str) {
 /// What went wrong, in words, from QUIC's and the OS's errors.
 fn why(e: &anyhow::Error) -> String {
     let m = format!("{e:#}");
-    if m.contains("smaller picture") {
+    if m.contains("no picture") {
+        "он не смог показать экран: нет разрешения «Запись экрана» у rd-server или экрана нет".into()
+    } else if m.contains("smaller picture") {
         "переключаюсь на разрешение, которое видеочип этого Mac декодирует сам".into()
     } else if m.contains("display changed") {
         "на нём сменилось разрешение экрана".into()
@@ -145,9 +147,11 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     }
     send.write_all(&hello).await?;
     let mut ok = [0u8; 1];
-    recv.read_exact(&mut ok).await.context("неверный ключ")?;
-    if ok[0] != 1 {
-        bail!("сервер не смог захватить экран (разрешение «Запись экрана»?)");
+    recv.read_exact(&mut ok).await.context("сервер закрыл соединение")?;
+    match ok[0] {
+        1 => {}
+        0 => bail!("неверный ключ"),
+        _ => bail!("no picture"),
     }
     let mut size = [0u8; 8];
     recv.read_exact(&mut size).await?;

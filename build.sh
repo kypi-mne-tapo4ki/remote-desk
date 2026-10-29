@@ -7,6 +7,11 @@ unset LDFLAGS CFLAGS
 cargo build --release --target aarch64-apple-darwin
 cargo build --release --target x86_64-apple-darwin --bin rd-client
 
+# A certificate of our own keeps macOS's permissions across rebuilds: they follow the certificate,
+# where an ad-hoc signature changes with every build. tools/make-cert.sh makes one.
+sign=-
+security find-identity -p codesigning 2>/dev/null | grep -q '"Remote Desk"' && sign="Remote Desk"
+
 app=RemoteDesk.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -38,13 +43,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign -s - --force "$app"
+codesign -s "$sign" --force --timestamp=none -i local.remote-desk.client "$app"
 # Only when it changed: a new rd-server is a new app to macOS, without Screen Recording and
 # Accessibility, and the running one would come back without them.
 new=target/aarch64-apple-darwin/release/rd-server
-codesign -s - --force -i local.remote-desk.server "$new"
+codesign -s "$sign" --force --timestamp=none -i local.remote-desk.server "$new"
 if ! cmp -s "$new" rd-server; then
     rm -f rd-server && cp "$new" rd-server
-    echo "rd-server changed: allow it Screen Recording and Accessibility again"
+    [ "$sign" = - ] && echo "rd-server changed: allow it Screen Recording and Accessibility again"
 fi
 echo "Built rd-server and $app"

@@ -3,3 +3,4 @@ target/
 /rd-server
 /tailscale-monterey/
 /for-macbook/
+/tools/*.pem

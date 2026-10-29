@@ -186,6 +186,15 @@ static CGDirectDisplayID make_virtual(uint32_t w, uint32_t h) {
     return display.displayID;
 }
 
+static BOOL pixel_size(CGDirectDisplayID d, size_t *w, size_t *h) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
+    if (!mode) return NO;
+    *w = CGDisplayModeGetPixelWidth(mode);
+    *h = CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    return *w >= 64 && *h >= 64;
+}
+
 static SCDisplay *find_display(CGDirectDisplayID want) {
     __block SCDisplay *display = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -212,23 +221,23 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, uint3
     CGGetOnlineDisplayList(0, NULL, &online);
     SCDisplay *display = online ? find_display(CGMainDisplayID()) : nil;
     if (!display && online) display = find_display(0);
+    // A monitor switched off can stay listed with no mode at all: nothing to capture there.
+    size_t w = 0, h = 0;
+    if (display && !pixel_size(display.displayID, &w, &h)) display = nil;
     if (!display) {
-        // No monitor (or it's off and gone from the Mac's view): show a display the client's size.
+        // No monitor, or none that shows anything: show a display the client's size.
         CGDirectDisplayID v = make_virtual(vw, vh);
         for (int i = 0; v && !display && i < 20; i++) {   // it takes a moment to show up
             usleep(150 * 1000);
             display = find_display(v);
         }
     }
-    if (!display) return -2;
+    if (!display || !pixel_size(display.displayID, &w, &h)) return -2;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     CGDirectDisplayID did = display.displayID;
     g_display = did;
     g_bounds = g_start_bounds = CGDisplayBounds(did);
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
-    size_t w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
-    CGDisplayModeRelease(mode);
     if (w > maxWidth) { h = h * maxWidth / w; w = maxWidth; }
     w &= ~(size_t)1; h &= ~(size_t)1;
 

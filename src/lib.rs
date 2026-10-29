@@ -3,7 +3,7 @@
 //! Wire format, after QUIC's own encryption:
 //! - The client opens a bidirectional stream and sends its 32-byte proof (`keys`)
 //!   and `u32 width wanted, u32 screen width, u32 screen height` (points, for a virtual display). The server answers
-//!   `u8 ok, u32 width, u32 height`; then the client sends 32-byte input events (`native/rd.h`).
+//!   `u8 ok (1; 0 wrong key, 2 no picture), u32 width, u32 height`; then the client sends 32-byte input events (`native/rd.h`).
 //! - The server opens a unidirectional stream of frames: `u8 1, u32 len, payload`, where payload is
 //!   `u8 key, u16 sps_len, sps, u16 pps_len, pps, AVCC data`.
 //! - Clipboard, both ways: one more unidirectional stream per copy, `u8 kind (1 text, 2 PNG), data`.
