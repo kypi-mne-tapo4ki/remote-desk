@@ -9,6 +9,8 @@
 
 static rd_frame_cb g_cb;
 static dispatch_queue_t g_queue;
+static dispatch_queue_t g_audio_queue;
+static rd_audio_cb g_audio_cb;
 static VTCompressionSessionRef g_enc;
 static SCStream *g_stream;
 static id g_output;
@@ -108,11 +110,56 @@ static void refine_later(void) {
 
 // ---- Capture ----
 
+// ---- Sound ----
+
+void rd_server_set_audio(rd_audio_cb cb) {
+    g_audio_cb = cb;
+}
+
+// ScreenCaptureKit hands over Float32, usually one buffer per channel: make it 16-bit stereo.
+static void audio_out(CMSampleBufferRef sb) {
+    rd_audio_cb cb = g_audio_cb;
+    if (!cb) return;
+    const AudioStreamBasicDescription *a =
+        CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sb));
+    if (!a || !(a->mFormatFlags & kAudioFormatFlagIsFloat) || a->mBitsPerChannel != 32 || a->mSampleRate != 48000) {
+        static BOOL told;
+        if (!told) { told = YES; NSLog(@"remote-desk: sound in a format not handled (%.0f Hz)", a ? a->mSampleRate : 0); }
+        return;
+    }
+    size_t need = 0;
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, &need, NULL, 0, NULL, NULL, 0, NULL);
+    AudioBufferList *abl = malloc(need);
+    CMBlockBufferRef bb = NULL;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, NULL, abl, need, NULL, NULL,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &bb) != noErr) {
+        free(abl);
+        return;
+    }
+    size_t frames = (size_t)CMSampleBufferGetNumSamples(sb);
+    UInt32 ch = a->mChannelsPerFrame ?: 1;
+    BOOL planar = (a->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    int16_t *out = malloc(frames * 2 * sizeof(int16_t));
+    for (size_t i = 0; i < frames; i++) {
+        for (UInt32 c = 0; c < 2; c++) {
+            UInt32 src = c < ch ? c : ch - 1;
+            float v = planar ? ((float *)abl->mBuffers[src].mData)[i] : ((float *)abl->mBuffers[0].mData)[i * ch + src];
+            v = v > 1 ? 1 : v < -1 ? -1 : v;
+            out[i * 2 + c] = (int16_t)(v * 32767);
+        }
+    }
+    cb(out, frames);
+    free(out);
+    free(abl);
+    CFRelease(bb);
+}
+
 @interface RDOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 
 @implementation RDOutput
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
+    if (type == SCStreamOutputTypeAudio) { audio_out(sb); return; }
     if (type != SCStreamOutputTypeScreen) return;
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     if (!atts || CFArrayGetCount(atts) == 0) return;
@@ -264,12 +311,19 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t maxPixels, uint32_t fps, uin
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     cfg.showsCursor = NO;   // the client draws its own cursor, without the round trip
     cfg.queueDepth = 5;
+    cfg.capturesAudio = YES;   // the whole Mac's sound, but not ours
+    cfg.excludesCurrentProcessAudio = YES;
+    cfg.sampleRate = 48000;
+    cfg.channelCount = 2;
 
     g_cb = cb;
     g_force_key = 1;
     g_output = [RDOutput new];
     g_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:g_output];
     NSError *err = nil;
+    if (!g_audio_queue) g_audio_queue = dispatch_queue_create("remote-desk.audio", DISPATCH_QUEUE_SERIAL);
+    if (![g_stream addStreamOutput:g_output type:SCStreamOutputTypeAudio sampleHandlerQueue:g_audio_queue error:&err])
+        NSLog(@"remote-desk: no sound: %@", err);
     if (![g_stream addStreamOutput:g_output type:SCStreamOutputTypeScreen sampleHandlerQueue:g_queue error:&err]) {
         NSLog(@"remote-desk: %@", err);
         return -4;

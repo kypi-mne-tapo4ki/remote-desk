@@ -20,6 +20,7 @@ extern "C" {
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
     fn rd_client_build() -> u32;
+    fn rd_client_audio(d: *const u8, len: usize);
     fn rd_client_update(zip: *const u8, len: usize);
     fn rd_client_cursor(png: *const u8, len: usize, hx: f32, hy: f32, w: f32, h: f32);
     fn rd_client_max_pixels() -> u32;
@@ -255,8 +256,18 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         Ok::<_, anyhow::Error>(())
     };
 
+    let audio_task = async {
+        loop {
+            let d = conn.read_datagram().await?;
+            unsafe { rd_client_audio(d.as_ptr(), d.len()) };
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
+
     tokio::select! {
         r = input_task => r,
+        r = audio_task => r,
         r = video_task => r,
         r = clip_task => r,
         r = resize_task => r,

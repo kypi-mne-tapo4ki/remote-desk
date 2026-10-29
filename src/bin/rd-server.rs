@@ -23,6 +23,7 @@ extern "C" {
     fn rd_server_stop();
     fn rd_server_keyframe();
     fn rd_server_changed() -> i32;
+    fn rd_server_set_audio(cb: extern "C" fn(*const i16, usize));
     fn rd_server_cursor(png: *mut *mut u8, len: *mut usize, hx: *mut f32, hy: *mut f32, w: *mut f32, h: *mut f32) -> i32;
     fn rd_server_set_bitrate(bps: u32);
     fn rd_server_inject(ev: *const u8);
@@ -31,6 +32,35 @@ extern "C" {
 static FRAMES: Mutex<Option<mpsc::Sender<Vec<u8>>>> = Mutex::new(None);
 // After a dropped frame, the client can't decode until the next keyframe.
 static NEED_KEY: AtomicBool = AtomicBool::new(true);
+static AUDIO: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> = Mutex::new(None);
+static AUDIO_ON: AtomicBool = AtomicBool::new(true);
+static AUDIO_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AUDIO_PENDING: Mutex<Vec<i16>> = Mutex::new(Vec::new());
+
+/// Cuts the sound into datagram-sized pieces; silent ones aren't sent.
+extern "C" fn on_audio(pcm: *const i16, frames: usize) {
+    if !AUDIO_ON.load(Relaxed) || pcm.is_null() {
+        return;
+    }
+    let guard = AUDIO.lock().unwrap();
+    let Some(tx) = guard.as_ref() else { return };
+    let mut pending = AUDIO_PENDING.lock().unwrap();
+    pending.extend_from_slice(unsafe { std::slice::from_raw_parts(pcm, frames * 2) });
+    let piece = AUDIO_FRAMES * 2;
+    while pending.len() >= piece {
+        let samples: Vec<i16> = pending.drain(..piece).collect();
+        let seq = AUDIO_SEQ.fetch_add(1, Relaxed);
+        if samples.iter().all(|s| s.unsigned_abs() < 4) {
+            continue;
+        }
+        let mut m = Vec::with_capacity(4 + piece * 2);
+        m.extend_from_slice(&seq.to_le_bytes());
+        for s in samples {
+            m.extend_from_slice(&s.to_le_bytes());
+        }
+        let _ = tx.send(m);
+    }
+}
 static DROPS: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn on_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize) {
@@ -121,6 +151,7 @@ fn main() -> Result<()> {
     }
     println!("Remote Desk: порт UDP {}, ключ {}", opts.port, pretty_key(&token));
 
+    unsafe { rd_server_set_audio(on_audio) };
     let rt = tokio::runtime::Runtime::new()?;
     std::thread::spawn(move || {
         if let Err(e) = rt.block_on(run(opts, token)) {
@@ -168,6 +199,7 @@ struct Session;
 impl Drop for Session {
     fn drop(&mut self) {
         *FRAMES.lock().unwrap() = None;
+        *AUDIO.lock().unwrap() = None;
         let mut ev = [0u8; EVENT_SIZE];
         ev[0] = EV_RELEASE_ALL;
         unsafe {
@@ -244,6 +276,7 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
             recv.read_exact(&mut ev).await?;
             match ev[0] {
                 EV_KEYFRAME => unsafe { rd_server_keyframe() },
+                EV_AUDIO => AUDIO_ON.store(ev[2] != 0, Relaxed),
                 _ => unsafe { rd_server_inject(ev.as_ptr()) },
             }
         }
@@ -311,6 +344,18 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
         });
     }
 
+    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    AUDIO_PENDING.lock().unwrap().clear();
+    AUDIO_ON.store(true, Relaxed);
+    *AUDIO.lock().unwrap() = Some(audio_tx);
+    let audio_task = async {
+        while let Some(m) = audio_rx.recv().await {
+            // A full send buffer means a slow link: drop the sound rather than delay it.
+            let _ = conn.send_datagram(m.into());
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+
     // The pointer is drawn on the client; its shape comes from here.
     let cursor_task = async {
         let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -345,6 +390,7 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     tokio::select! {
         r = video_task => r,
         r = cursor_task => r,
+        r = audio_task => r,
         r = input_task => r,
         r = clip_task => r,
         r = clip_out(&conn) => r,

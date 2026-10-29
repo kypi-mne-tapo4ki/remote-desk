@@ -18,6 +18,10 @@ pub const DEFAULT_PORT: u16 = 7420;
 pub const EVENT_SIZE: usize = 32;
 pub const EV_RELEASE_ALL: u8 = 5;
 pub const EV_KEYFRAME: u8 = 6;
+pub const EV_AUDIO: u8 = 7;
+/// Sound travels as QUIC datagrams, `u32 sequence` and 5 ms of 48 kHz 16-bit stereo: a lost one
+/// is a 5 ms gap, never a delay for the ones after it.
+pub const AUDIO_FRAMES: usize = 240;
 pub const SERVER_NAME: &str = "remote-desk";
 
 pub fn transport() -> quinn::TransportConfig {

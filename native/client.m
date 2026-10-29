@@ -6,6 +6,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <Security/Security.h>
+#import <os/lock.h>
 #import <IOKit/ps/IOPSKeys.h>
 #include "rd.h"
 
@@ -178,8 +179,13 @@ void rd_client_offline(const char *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{ set_note(s); });
 }
 
+static void send_sound_state(void);
+
 void rd_client_online(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{ set_note(nil); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        set_note(nil);
+        send_sound_state();
+    });
 }
 
 @implementation RDView {
@@ -276,6 +282,7 @@ static void held(rd_event *ev) {
 
 @interface RDApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
 - (void)toggleSharp:(NSMenuItem *)sender;
+- (void)toggleSound:(NSMenuItem *)sender;
 @end
 
 @implementation RDApp
@@ -316,6 +323,10 @@ void rd_client_init(rd_input_cb cb) {
     sharp.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"sharpOnPower"] ? NSControlStateValueOn : NSControlStateValueOff;
     sharp.toolTip = @"От сети: полное разрешение, его декодирует процессор. От батареи: столько, сколько тянет видеочип.";
     [appMenu addItem:sharp];
+    NSMenuItem *sound = item(@"Звук с удалённого Mac", @selector(toggleSound:), @"");
+    sound.target = g_app;
+    sound.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"soundOff"] ? NSControlStateValueOff : NSControlStateValueOn;
+    [appMenu addItem:sound];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItem:item(@"Выйти из Remote Desk", @selector(terminate:), @"q")];
     appItem.submenu = appMenu;
@@ -434,6 +445,94 @@ int32_t rd_client_wants_reconnect(void) {
     g_reconnect = 0;
     return r;
 }
+
+// ---- Sound: a small buffer against network jitter, played by AVAudioEngine ----
+
+enum { RATE = 48000, RING = RATE, TARGET = RATE * 40 / 1000, TOO_MUCH = RATE * 150 / 1000 };
+static int16_t g_ring[RING * 2];   // interleaved stereo
+static size_t g_head, g_count;     // read position, frames held
+static BOOL g_filling = YES;       // after a gap: wait for TARGET before playing again
+static os_unfair_lock g_alock = OS_UNFAIR_LOCK_INIT;
+static AVAudioEngine *g_engine;
+static AVAudioSourceNode *g_source;
+
+static void send_sound_state(void) {
+    rd_event ev = {0};
+    ev.type = RD_EV_AUDIO;
+    ev.down = ![[NSUserDefaults standardUserDefaults] boolForKey:@"soundOff"];
+    send_ev(&ev);
+}
+
+static void start_sound(void) {
+    if (g_engine.isRunning) return;
+    NSError *e = nil;
+    if (![g_engine startAndReturnError:&e]) NSLog(@"remote-desk: no sound output: %@", e);
+}
+
+static void setup_sound(void) {
+    AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:2];
+    g_engine = [AVAudioEngine new];
+    g_source = [[AVAudioSourceNode alloc] initWithFormat:fmt renderBlock:
+        ^OSStatus(BOOL *silent, const AudioTimeStamp *ts, AVAudioFrameCount n, AudioBufferList *out) {
+            float *l = out->mBuffers[0].mData, *r = out->mNumberBuffers > 1 ? out->mBuffers[1].mData : l;
+            os_unfair_lock_lock(&g_alock);
+            if (g_count > TOO_MUCH) {   // behind: skip ahead rather than lag the picture
+                size_t drop = g_count - TARGET;
+                g_head = (g_head + drop) % RING;
+                g_count -= drop;
+            }
+            if (g_filling && g_count >= TARGET) g_filling = NO;
+            if (!g_filling && g_count < n) g_filling = YES;
+            if (g_filling) {
+                os_unfair_lock_unlock(&g_alock);
+                memset(l, 0, n * sizeof(float));
+                if (r != l) memset(r, 0, n * sizeof(float));
+                *silent = YES;
+                return noErr;
+            }
+            for (AVAudioFrameCount i = 0; i < n; i++) {
+                size_t at = (g_head + i) % RING;
+                l[i] = g_ring[at * 2] / 32768.0f;
+                if (r != l) r[i] = g_ring[at * 2 + 1] / 32768.0f;
+            }
+            g_head = (g_head + n) % RING;
+            g_count -= n;
+            os_unfair_lock_unlock(&g_alock);
+            return noErr;
+        }];
+    [g_engine attachNode:g_source];
+    [g_engine connect:g_source to:g_engine.mainMixerNode format:fmt];
+    // Headphones in or out stop the engine.
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification
+                                                    object:g_engine queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification *n) { start_sound(); }];
+    start_sound();
+}
+
+// One datagram: u32 sequence, then 16-bit stereo frames.
+void rd_client_audio(const uint8_t *d, size_t len) {
+    if (len <= 4) return;
+    size_t frames = (len - 4) / 4;
+    const int16_t *pcm = (const int16_t *)(d + 4);
+    os_unfair_lock_lock(&g_alock);
+    for (size_t i = 0; i < frames && g_count < RING; i++) {
+        size_t at = (g_head + g_count) % RING;
+        g_ring[at * 2] = pcm[i * 2];
+        g_ring[at * 2 + 1] = pcm[i * 2 + 1];
+        g_count++;
+    }
+    os_unfair_lock_unlock(&g_alock);
+}
+
+@implementation RDApp (Sound)
+- (void)toggleSound:(NSMenuItem *)sender {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL off = ![d boolForKey:@"soundOff"];
+    [d setBool:off forKey:@"soundOff"];
+    sender.state = off ? NSControlStateValueOff : NSControlStateValueOn;
+    send_sound_state();
+}
+@end
 
 // ---- Updates: the server hands over a newer build of this app ----
 
@@ -704,6 +803,7 @@ void rd_client_run(void) {
     watch_keys();
     update_hotkeys();
     recheck_sharp();
+    setup_sound();
     CFRunLoopSourceRef power = IOPSNotificationCreateRunLoopSource(power_changed, NULL);
     if (power) CFRunLoopAddSource(CFRunLoopGetMain(), power, kCFRunLoopDefaultMode);
     [NSApp run];
