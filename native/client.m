@@ -31,10 +31,24 @@ static void update_title(void) {
     g_window.title = [NSString stringWithFormat:@"Remote Desk: %@ · %@ (⌃⌥⌘R)", g_status, keys];
 }
 
+// Private, but what remote desktop apps use: without it this Mac acts on ⌘Tab, ⌃Space and other
+// system shortcuts itself before the event tap sees them. The setting dies with the process.
+extern int CGSMainConnectionID(void);
+extern CGError CGSSetGlobalHotKeyOperatingMode(int conn, int mode);   // 0 on, 1 off
+
+static void update_hotkeys(void) {
+    static int mode = -1;
+    int want = (g_capture && [NSApp isActive] && g_window.isKeyWindow) ? 1 : 0;
+    if (want == mode) return;
+    mode = want;
+    CGSSetGlobalHotKeyOperatingMode(CGSMainConnectionID(), want);
+}
+
 static void set_capture(BOOL on) {
     if (g_capture == on) return;
     g_capture = on;
     if (!on) send_type(RD_EV_RELEASE_ALL);
+    update_hotkeys();
     update_title();
 }
 
@@ -251,8 +265,11 @@ static void held(rd_event *ev) {
 
 @implementation RDApp
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
-- (void)applicationDidResignActive:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); }
-- (void)windowDidResignKey:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); }
+- (void)applicationDidResignActive:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); update_hotkeys(); }
+- (void)applicationDidBecomeActive:(NSNotification *)n { update_hotkeys(); }
+- (void)applicationWillTerminate:(NSNotification *)n { g_capture = NO; update_hotkeys(); }
+- (void)windowDidResignKey:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); update_hotkeys(); }
+- (void)windowDidBecomeKey:(NSNotification *)n { update_hotkeys(); }
 - (void)toggleCapture:(id)sender { set_capture(!g_capture); }
 @end
 

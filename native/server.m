@@ -252,6 +252,11 @@ static void mouse_button(int button, int down, int clicks) {
 
 static void key(int code, int down, uint64_t flags, int repeat) {
     CGEventRef e = CGEventCreateKeyboardEvent(g_src, (CGKeyCode)code, down);
+    // Arrows and other keys arrive marked Fn and NumericPad by the client's keyboard. Fn passed on
+    // turns arrows into Home/End/PageUp/PageDown here: keep Fn only while the Fn key is held.
+    const uint64_t marks = kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
+    flags = (flags & ~marks) | (CGEventGetFlags(e) & kCGEventFlagMaskNumericPad);
+    if (g_keys[63] || (code == 63 && down)) flags |= kCGEventFlagMaskSecondaryFn;
     CGEventSetFlags(e, (CGEventFlags)flags);
     if (repeat) CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
     post(e);
