@@ -17,6 +17,8 @@ static volatile int g_want_key;
 static NSString *g_status = @"Подключение…";
 static VTDecompressionSessionRef g_dec;     // network thread
 static NSString *g_decoder = @"";
+static CALayer *g_dim;                      // over the picture while there is no connection
+static CATextLayer *g_note;
 
 static void send_ev(rd_event *ev) {
     if (g_send) g_send((const uint8_t *)ev);
@@ -146,8 +148,43 @@ static uint8_t cg_momentum(NSEventPhase p) {
 @interface RDView : NSView
 @end
 
+static void layout_note(void) {
+    if (!g_dim) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGRect b = g_layer.bounds;
+    g_dim.frame = b;
+    CGFloat w = MIN(b.size.width - 40, 520), h = 150;
+    g_note.frame = CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
+    g_note.contentsScale = g_window.backingScaleFactor ?: 2;
+    [CATransaction commit];
+}
+
+static void set_note(NSString *text) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    g_dim.hidden = text == nil;
+    if (text) g_note.string = [@"\n" stringByAppendingString:text];
+    [CATransaction commit];
+    layout_note();
+}
+
+void rd_client_offline(const char *msg) {
+    NSString *s = [NSString stringWithUTF8String:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{ set_note(s); });
+}
+
+void rd_client_online(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ set_note(nil); });
+}
+
 @implementation RDView {
     NSTrackingArea *_area;
+}
+
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    layout_note();
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -451,6 +488,19 @@ void rd_client_run(void) {
     g_layer = [AVSampleBufferDisplayLayer layer];
     g_layer.videoGravity = AVLayerVideoGravityResizeAspect;
     g_layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    g_dim = [CALayer layer];
+    g_dim.backgroundColor = CGColorCreateGenericGray(0, 0.55);
+    g_dim.zPosition = 10;
+    g_note = [CATextLayer layer];
+    g_note.font = (__bridge CFTypeRef)[NSFont systemFontOfSize:18 weight:NSFontWeightMedium];
+    g_note.fontSize = 18;
+    g_note.foregroundColor = CGColorGetConstantColor(kCGColorWhite);
+    g_note.backgroundColor = CGColorCreateGenericGray(0.12, 0.92);
+    g_note.cornerRadius = 12;
+    g_note.alignmentMode = kCAAlignmentCenter;
+    g_note.wrapped = YES;
+    [g_dim addSublayer:g_note];
+    [g_layer addSublayer:g_dim];
     v.layer = g_layer;
     v.wantsLayer = YES;
     g_window.contentView = v;

@@ -17,8 +17,9 @@ pub const SERVER_NAME: &str = "remote-desk";
 
 pub fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
-    t.keep_alive_interval(Some(Duration::from_secs(2)));
+    // A lost link shows within 5 seconds (a server that just quits sends nothing).
+    t.max_idle_timeout(Some(Duration::from_secs(5).try_into().unwrap()));
+    t.keep_alive_interval(Some(Duration::from_secs(1)));
     // A small send buffer: when the link is slow, frames are dropped at the source instead of
     // queuing up and making the picture late.
     t.send_window(384 * 1024);

@@ -16,6 +16,8 @@ extern "C" {
     fn rd_client_init(cb: InputCb);
     fn rd_client_ask(host: *mut c_char, host_cap: usize, token: *mut c_char, token_cap: usize) -> i32;
     fn rd_client_status(msg: *const c_char);
+    fn rd_client_offline(msg: *const c_char);
+    fn rd_client_online();
     fn rd_client_screen_width() -> u32;
     fn rd_client_set_size(w: u32, h: u32);
     fn rd_client_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize);
@@ -29,6 +31,30 @@ extern "C" fn on_input(ev: *const u8) {
     e.copy_from_slice(slice(ev, EVENT_SIZE));
     if let Some(tx) = INPUT.get() {
         let _ = tx.send(e);
+    }
+}
+
+/// The message over the picture while there is no connection.
+fn offline(s: &str) {
+    let c = CString::new(s).unwrap_or_default();
+    unsafe { rd_client_offline(c.as_ptr()) };
+}
+
+/// What went wrong, in words, from QUIC's and the OS's errors.
+fn why(e: &anyhow::Error) -> String {
+    let m = format!("{e:#}");
+    if m.contains("display changed") {
+        "на нём сменилось разрешение экрана".into()
+    } else if m.contains("timed out") || m.contains("не отвечает") {
+        "сервер не отвечает: он выключен, Mac спит или пропал интернет".into()
+    } else if m.contains("не найден") {
+        "адрес не найден: проверьте Tailscale".into()
+    } else if m.contains("unreachable") || m.contains("No route") || m.contains("Network is down") {
+        "нет сети: проверьте интернет и Tailscale".into()
+    } else if m.contains("closed") || m.contains("reset") {
+        "сервер закрыл соединение".into()
+    } else {
+        m
     }
 }
 
@@ -64,19 +90,21 @@ fn main() -> Result<()> {
 
 async fn keep_connected(host: String, keys: Keys, mut rx: mpsc::UnboundedReceiver<[u8; EVENT_SIZE]>) {
     let keys = Arc::new(keys);
+    offline(&format!("Подключение к {host}…"));
     loop {
         status("Подключение…");
-        match session(&host, &keys, &mut rx).await {
-            Ok(()) => status("Соединение закрыто, повтор…"),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if msg.contains("неверный ключ") {
-                    status("Неверный ключ: перезапустите и введите ключ сервера");
-                    return;
-                }
-                status(&format!("Нет связи ({msg}), повтор…"));
-            }
+        let e = match session(&host, &keys, &mut rx).await {
+            Ok(()) => anyhow::anyhow!("closed"),
+            Err(e) => e,
+        };
+        if format!("{e:#}").contains("неверный ключ") {
+            status("Неверный ключ");
+            offline("Неверный ключ.\nЗакройте Remote Desk, откройте снова и введите ключ, который показал сервер.");
+            return;
         }
+        let reason = why(&e);
+        status("Нет связи, переподключаюсь…");
+        offline(&format!("Нет связи с {host}\n{reason}\n\nПереподключаюсь…"));
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -120,6 +148,7 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     unsafe { rd_client_set_size(w, h) };
     let title = format!("{host}, {w}×{h}");
     status(&title);
+    unsafe { rd_client_online() };
 
     while rx.try_recv().is_ok() {} // input from before this connection
     let input_task = async {
