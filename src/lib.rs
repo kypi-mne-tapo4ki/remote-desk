@@ -2,10 +2,11 @@
 //!
 //! Wire format, after QUIC's own encryption:
 //! - The client opens a bidirectional stream and sends its 32-byte proof (`keys`)
-//!   and `u32 screen width`. The server answers
+//!   and `u32 width wanted, u32 screen width, u32 screen height` (points, for a virtual display). The server answers
 //!   `u8 ok, u32 width, u32 height`; then the client sends 32-byte input events (`native/rd.h`).
 //! - The server opens a unidirectional stream of frames: `u8 1, u32 len, payload`, where payload is
 //!   `u8 key, u16 sps_len, sps, u16 pps_len, pps, AVCC data`.
+//! - Clipboard, both ways: one more unidirectional stream per copy, `u8 kind (1 text, 2 PNG), data`.
 
 use std::{sync::Arc, time::Duration};
 
@@ -60,6 +61,47 @@ fn take16(p: &[u8]) -> Option<(&[u8], &[u8])> {
     let n = u16::from_le_bytes([*p.first()?, *p.get(1)?]) as usize;
     let rest = &p[2..];
     (rest.len() >= n).then(|| rest.split_at(n))
+}
+
+extern "C" {
+    fn rd_clip_poll(data: *mut *mut u8, len: *mut usize, kind: *mut i32) -> i32;
+    fn rd_clip_free(data: *mut u8);
+    fn rd_clip_set(data: *const u8, len: usize, kind: i32);
+}
+
+const CLIP_MAX: usize = 32 << 20;
+
+/// Sends this Mac's clipboard whenever it changes.
+pub async fn clip_out(conn: &quinn::Connection) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tick.tick().await;
+        let copied = tokio::task::spawn_blocking(|| {
+            let (mut p, mut n, mut kind) = (std::ptr::null_mut(), 0usize, 0i32);
+            if unsafe { rd_clip_poll(&mut p, &mut n, &mut kind) } == 0 {
+                return None;
+            }
+            let data = slice(p, n).to_vec();
+            unsafe { rd_clip_free(p) };
+            Some((kind as u8, data))
+        })
+        .await?;
+        if let Some((kind, data)) = copied {
+            let mut s = conn.open_uni().await?;
+            s.write_all(&[kind]).await?;
+            s.write_all(&data).await?;
+            s.finish()?;
+        }
+    }
+}
+
+/// Puts what the other Mac copied on this one's clipboard.
+pub async fn clip_in(mut s: quinn::RecvStream) -> anyhow::Result<()> {
+    let d = s.read_to_end(CLIP_MAX + 1).await?;
+    if d.len() > 1 {
+        tokio::task::spawn_blocking(move || unsafe { rd_clip_set(d[1..].as_ptr(), d.len() - 1, d[0] as i32) }).await?;
+    }
+    Ok(())
 }
 
 pub fn slice<'a>(p: *const u8, n: usize) -> &'a [u8] {

@@ -19,6 +19,7 @@ extern "C" {
     fn rd_client_offline(msg: *const c_char);
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
+    fn rd_client_screen_points(w: *mut u32, h: *mut u32);
     fn rd_client_wants_smaller() -> i32;
     fn rd_client_set_size(w: u32, h: u32);
     fn rd_client_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize);
@@ -137,7 +138,11 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
 
     let (mut send, mut recv) = conn.open_bi().await?;
     let mut hello = keys.auth.to_vec();
-    hello.extend_from_slice(&unsafe { rd_client_screen_width() }.to_le_bytes());
+    let (mut pw, mut ph) = (0u32, 0u32);
+    unsafe { rd_client_screen_points(&mut pw, &mut ph) };
+    for n in [unsafe { rd_client_screen_width() }, pw, ph] {
+        hello.extend_from_slice(&n.to_le_bytes());
+    }
     send.write_all(&hello).await?;
     let mut ok = [0u8; 1];
     recv.read_exact(&mut ok).await.context("неверный ключ")?;
@@ -161,8 +166,8 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         Ok::<_, anyhow::Error>(())
     };
 
+    let mut video = conn.accept_uni().await?;
     let video_task = async {
-        let mut video = conn.accept_uni().await?;
         let mut buf = Vec::new();
         let (mut frames, mut bytes, mut since) = (0u32, 0usize, std::time::Instant::now());
         loop {
@@ -198,9 +203,23 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         Ok::<_, anyhow::Error>(())
     };
 
+    // The first stream the server opens is the video; every later one is a copy from its clipboard.
+    let clip_task = async {
+        loop {
+            let s = conn.accept_uni().await?;
+            tokio::spawn(async move {
+                let _ = clip_in(s).await;
+            });
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
+
     tokio::select! {
         r = input_task => r,
         r = video_task => r,
+        r = clip_task => r,
+        r = clip_out(&conn) => r,
     }
 }
 

@@ -1,5 +1,5 @@
 fn main() {
-    for (lib, file) in [("rdserver", "native/server.m"), ("rdclient", "native/client.m")] {
+    for (lib, file) in [("rdserver", "native/server.m"), ("rdclient", "native/client.m"), ("rdclip", "native/clip.m")] {
         cc::Build::new()
             .file(file)
             .flag("-fobjc-arc")

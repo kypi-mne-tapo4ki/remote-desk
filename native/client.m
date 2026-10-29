@@ -363,6 +363,14 @@ uint32_t rd_client_screen_width(void) {
     return (uint32_t)w;
 }
 
+// This Mac's screen in points: the size of the display the server makes when it has no monitor.
+void rd_client_screen_points(uint32_t *w, uint32_t *h) {
+    __block NSSize s = NSZeroSize;
+    dispatch_sync(dispatch_get_main_queue(), ^{ s = NSScreen.mainScreen.frame.size; });
+    *w = (uint32_t)s.width;
+    *h = (uint32_t)s.height;
+}
+
 static volatile int g_smaller;   // the GPU refused this size: reconnect asking for less
 
 int32_t rd_client_wants_smaller(void) {

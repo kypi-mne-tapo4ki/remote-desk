@@ -18,6 +18,9 @@ static CGRect g_bounds;           // the captured display, in global points
 static IOPMAssertionID g_awake;
 static CGDirectDisplayID g_display;
 static CGRect g_start_bounds;     // at the start of the session: a change restarts it at the new size
+static uint32_t g_bitrate;        // what the rate control in rd-server asked for
+static uint64_t g_gen;            // bumped by every new frame: a refine runs only on a still screen
+static id g_virtual;              // a display of our own when the Mac has none
 
 // ---- Encoding ----
 
@@ -72,6 +75,7 @@ static int make_encoder(int w, int h, int fps, int bitrate) {
     set_prop(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@60);
     set_prop(kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
     set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bitrate));
+    g_bitrate = (uint32_t)bitrate;
     VTCompressionSessionPrepareToEncodeFrames(g_enc);
     return 0;
 }
@@ -85,6 +89,21 @@ static void encode(CVPixelBufferRef pb) {
     }
     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
     VTCompressionSessionEncodeFrame(g_enc, pb, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)opts, NULL, NULL);
+}
+
+// Low-latency rate control keeps each frame small, so text right after a change comes out soft.
+// Once the screen has been still for a moment, send the same picture again at a high bitrate.
+static void refine_later(void) {
+    uint64_t gen = ++g_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), g_queue, ^{
+        if (gen != g_gen || !g_enc || !g_last) return;
+        uint32_t boost = MAX(g_bitrate * 4, 40000000u);
+        set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(boost));
+        encode(g_last);
+        encode(g_last);
+        VTCompressionSessionCompleteFrames(g_enc, kCMTimeInvalid);
+        set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(g_bitrate));
+    });
 }
 
 // ---- Capture ----
@@ -106,6 +125,7 @@ static void encode(CVPixelBufferRef pb) {
     if (g_last) CVPixelBufferRelease(g_last);
     g_last = pb;
     encode(pb);
+    refine_later();
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -113,25 +133,95 @@ static void encode(CVPixelBufferRef pb) {
 }
 @end
 
-int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, rd_frame_cb cb,
-                        uint32_t *outW, uint32_t *outH) {
+// ---- A display of our own, for a Mac without a monitor ----
+// CGVirtualDisplay is private (macOS 11+), the same that DeskPad and BetterDisplay use.
+
+// Declared only for their types: the classes come from NSClassFromString, so nothing links to them.
+@interface CGVirtualDisplayDescriptor : NSObject
+- (void)setDispatchQueue:(dispatch_queue_t)q;
+@property (retain) NSString *name;
+@property unsigned int maxPixelsWide, maxPixelsHigh;
+@property CGSize sizeInMillimeters;
+@property unsigned int productID, vendorID, serialNum;
+@end
+
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(NSUInteger)w height:(NSUInteger)h refreshRate:(double)r;
+@end
+
+@interface CGVirtualDisplaySettings : NSObject
+@property unsigned int hiDPI;
+@property (retain) NSArray *modes;
+@end
+
+@interface CGVirtualDisplay : NSObject
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)d;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)s;
+@property (readonly) CGDirectDisplayID displayID;
+@end
+
+static CGDirectDisplayID make_virtual(uint32_t w, uint32_t h) {
+    Class D = NSClassFromString(@"CGVirtualDisplayDescriptor"), V = NSClassFromString(@"CGVirtualDisplay"),
+          S = NSClassFromString(@"CGVirtualDisplaySettings"), M = NSClassFromString(@"CGVirtualDisplayMode");
+    if (!D || !V || !S || !M) return 0;
+    if (w < 800 || h < 600) { w = 1920; h = 1080; }
+    if (w > 2560) { h = h * 2560 / w; w = 2560; }
+    CGVirtualDisplayDescriptor *desc = [D new];
+    [desc setDispatchQueue:dispatch_get_main_queue()];
+    desc.name = @"Remote Desk";
+    desc.maxPixelsWide = w;
+    desc.maxPixelsHigh = h;
+    desc.sizeInMillimeters = CGSizeMake(w * 0.2646, h * 0.2646);   // 96 dpi
+    desc.productID = 0x5244;
+    desc.vendorID = 0x3456;
+    desc.serialNum = 1;
+    CGVirtualDisplay *display = [(CGVirtualDisplay *)[V alloc] initWithDescriptor:desc];
+    if (!display) return 0;
+    CGVirtualDisplaySettings *settings = [S new];
+    settings.hiDPI = 0;
+    settings.modes = @[[(CGVirtualDisplayMode *)[M alloc] initWithWidth:w height:h refreshRate:60]];
+    if (![display applySettings:settings]) return 0;
+    g_virtual = display;
+    NSLog(@"remote-desk: no monitor, made a %u×%u display", w, h);
+    return display.displayID;
+}
+
+static SCDisplay *find_display(CGDirectDisplayID want) {
+    __block SCDisplay *display = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
+        if (err) NSLog(@"remote-desk: %@", err);
+        for (SCDisplay *d in content.displays)
+            if (d.displayID == want) display = d;
+        if (!display && !want) display = content.displays.firstObject;
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    return display;
+}
+
+int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, uint32_t vw, uint32_t vh,
+                        rd_frame_cb cb, uint32_t *outW, uint32_t *outH) {
     if (!CGPreflightScreenCaptureAccess()) {
         CGRequestScreenCaptureAccess();
         return -1;
     }
     if (!g_queue) g_queue = dispatch_queue_create("remote-desk.capture", DISPATCH_QUEUE_SERIAL);
 
-    __block SCDisplay *display = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
-        if (err) NSLog(@"remote-desk: %@", err);
-        for (SCDisplay *d in content.displays)
-            if (d.displayID == CGMainDisplayID()) display = d;
-        if (!display) display = content.displays.firstObject;
-        dispatch_semaphore_signal(sem);
-    }];
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    uint32_t online = 0;
+    CGGetOnlineDisplayList(0, NULL, &online);
+    SCDisplay *display = online ? find_display(CGMainDisplayID()) : nil;
+    if (!display && online) display = find_display(0);
+    if (!display) {
+        // No monitor (or it's off and gone from the Mac's view): show a display the client's size.
+        CGDirectDisplayID v = make_virtual(vw, vh);
+        for (int i = 0; v && !display && i < 20; i++) {   // it takes a moment to show up
+            usleep(150 * 1000);
+            display = find_display(v);
+        }
+    }
     if (!display) return -2;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     CGDirectDisplayID did = display.displayID;
     g_display = did;
@@ -197,6 +287,7 @@ void rd_server_stop(void) {
         if (g_last) { CVPixelBufferRelease(g_last); g_last = NULL; }
     });
     if (g_awake) { IOPMAssertionRelease(g_awake); g_awake = 0; }
+    g_virtual = nil;   // gone with its last reference
 }
 
 // Polled: a reconfiguration callback needs the main run loop to see the change, and doesn't always.
@@ -206,11 +297,14 @@ int32_t rd_server_changed(void) {
 
 void rd_server_keyframe(void) {
     g_force_key = 1;
-    if (g_queue) dispatch_async(g_queue, ^{ if (g_force_key && g_last) encode(g_last); });
+    if (g_queue) dispatch_async(g_queue, ^{
+        if (g_force_key && g_last) { encode(g_last); refine_later(); }
+    });
 }
 
 void rd_server_set_bitrate(uint32_t bps) {
     if (g_queue) dispatch_async(g_queue, ^{
+        g_bitrate = bps;
         if (g_enc) set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bps));
     });
 }
