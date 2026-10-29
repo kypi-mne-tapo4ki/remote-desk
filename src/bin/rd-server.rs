@@ -1,0 +1,265 @@
+//! Runs on the Mac being controlled. Usage: rd-server [--port N] [--max-width PX] [--fps N]
+//! [--mbps N] [--new-key]
+
+use anyhow::{bail, Context, Result};
+use remote_desk::*;
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+type FrameCb = extern "C" fn(*const u8, usize, i32, *const u8, usize, *const u8, usize);
+
+extern "C" {
+    fn rd_server_check() -> i32;
+    fn rd_server_main_loop();
+    fn rd_server_start(max_width: u32, fps: u32, bitrate: u32, cb: FrameCb, w: *mut u32, h: *mut u32) -> i32;
+    fn rd_server_stop();
+    fn rd_server_keyframe();
+    fn rd_server_set_bitrate(bps: u32);
+    fn rd_server_inject(ev: *const u8);
+}
+
+static FRAMES: Mutex<Option<mpsc::Sender<Vec<u8>>>> = Mutex::new(None);
+// After a dropped frame, the client can't decode until the next keyframe.
+static NEED_KEY: AtomicBool = AtomicBool::new(true);
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize) {
+    let key = key != 0;
+    if NEED_KEY.load(Relaxed) && !key {
+        return;
+    }
+    let guard = FRAMES.lock().unwrap();
+    let Some(tx) = guard.as_ref() else { return };
+    let msg = frame_message(slice(data, len), key, slice(sps, sps_len), slice(pps, pps_len));
+    match tx.try_send(msg) {
+        Ok(()) => {
+            if key {
+                NEED_KEY.store(false, Relaxed);
+            }
+        }
+        Err(_) => {
+            NEED_KEY.store(true, Relaxed);
+            DROPS.fetch_add(1, Relaxed);
+            unsafe { rd_server_keyframe() };
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Opts {
+    port: u16,
+    max_width: u32,
+    fps: u32,
+    max_bitrate: u32,
+    new_key: bool,
+}
+
+fn parse_args() -> Result<Opts> {
+    let mut o = Opts { port: DEFAULT_PORT, max_width: 2560, fps: 60, max_bitrate: 20_000_000, new_key: false };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut num = |name: &str| -> Result<u32> {
+            args.next().with_context(|| format!("{name}: нужно число"))?.parse().with_context(|| format!("{name}: нужно число"))
+        };
+        match a.as_str() {
+            "--port" => o.port = num("--port")? as u16,
+            "--max-width" => o.max_width = num("--max-width")?,
+            "--fps" => o.fps = num("--fps")?.clamp(10, 120),
+            "--mbps" => o.max_bitrate = num("--mbps")?.clamp(1, 200) * 1_000_000,
+            "--new-key" => o.new_key = true,
+            _ => bail!("Неизвестный параметр {a}. Есть: --port, --max-width, --fps, --mbps, --new-key"),
+        }
+    }
+    Ok(o)
+}
+
+fn token_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Library/Application Support/remote-desk/key")
+}
+
+fn load_or_create_token(new: bool) -> Result<String> {
+    let path = token_path();
+    if !new {
+        if let Ok(t) = std::fs::read_to_string(&path) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+    }
+    let mut bytes = [0u8; 12];
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let t: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, &t)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(t)
+}
+
+fn main() -> Result<()> {
+    let opts = parse_args()?;
+    let token = load_or_create_token(opts.new_key)?;
+    let perms = unsafe { rd_server_check() };
+    if perms & 1 == 0 {
+        eprintln!("Нужно разрешение «Запись экрана»: Системные настройки → Конфиденциальность и безопасность.");
+    }
+    if perms & 2 == 0 {
+        eprintln!("Нужно разрешение «Универсальный доступ» (для мыши и клавиш): там же.");
+    }
+    println!("Remote Desk: порт UDP {}, ключ {}", opts.port, pretty_key(&token));
+
+    let rt = tokio::runtime::Runtime::new()?;
+    std::thread::spawn(move || {
+        if let Err(e) = rt.block_on(run(opts, token)) {
+            eprintln!("Ошибка: {e:#}");
+            std::process::exit(1);
+        }
+    });
+    // ScreenCaptureKit and the event system want a main run loop.
+    unsafe { rd_server_main_loop() };
+    Ok(())
+}
+
+async fn run(opts: Opts, token: String) -> Result<()> {
+    // The certificate's key comes from the connection key, so clients can tell it's us.
+    let keys = keys(&token);
+    let pair = rcgen::KeyPair::try_from(keys.pkcs8.as_slice())?;
+    let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.into()])?.self_signed(&pair)?;
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(keys.pkcs8.clone());
+    let mut cfg = quinn::ServerConfig::with_single_cert(vec![cert.der().clone()], key.into())?;
+    cfg.transport_config(Arc::new(transport()));
+    let endpoint = quinn::Endpoint::server(cfg, SocketAddr::from(([0u16; 8], opts.port)))
+        .context("не удалось открыть порт")?;
+
+    while let Some(incoming) = endpoint.accept().await {
+        let conn = match incoming.await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Не удалось подключиться: {e}");
+                continue;
+            }
+        };
+        let who = conn.remote_address();
+        println!("Подключение: {who}");
+        match serve(conn, &keys.auth, &opts).await {
+            Ok(()) => println!("Отключено: {who}"),
+            Err(e) => println!("Отключено: {who} ({e:#})"),
+        }
+    }
+    Ok(())
+}
+
+/// Stops the capture and lets go of every key and button, however the session ends.
+struct Session;
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        *FRAMES.lock().unwrap() = None;
+        let mut ev = [0u8; EVENT_SIZE];
+        ev[0] = EV_RELEASE_ALL;
+        unsafe {
+            rd_server_inject(ev.as_ptr());
+            rd_server_stop();
+        }
+    }
+}
+
+async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()> {
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let mut given = [0u8; 32];
+    recv.read_exact(&mut given).await?;
+    if given.iter().zip(auth).fold(0, |d, (a, b)| d | (a ^ b)) != 0 {
+        send.write_all(&[0]).await?;
+        let _ = send.finish();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bail!("неверный ключ");
+    }
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(3);
+    *FRAMES.lock().unwrap() = Some(tx);
+    NEED_KEY.store(true, Relaxed);
+    let _session = Session;
+
+    let mut bitrate = o.max_bitrate / 2;
+    let (max_width, fps) = (o.max_width, o.fps);
+    let (w, h, rc) = tokio::task::spawn_blocking(move || {
+        let (mut w, mut h) = (0u32, 0u32);
+        let rc = unsafe { rd_server_start(max_width, fps, bitrate, on_frame, &mut w, &mut h) };
+        (w, h, rc)
+    })
+    .await?;
+    if rc != 0 {
+        send.write_all(&[0]).await?;
+        bail!(if rc == -1 { "нет разрешения «Запись экрана»".to_string() } else { format!("захват экрана не запустился ({rc})") });
+    }
+    let mut hello = vec![1u8];
+    hello.extend_from_slice(&w.to_le_bytes());
+    hello.extend_from_slice(&h.to_le_bytes());
+    send.write_all(&hello).await?;
+    println!("Экран {w}×{h}, {fps} к/с");
+
+    let mut video = conn.open_uni().await?;
+    let video_task = async {
+        while let Some(m) = rx.recv().await {
+            video.write_all(&m).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let input_task = async {
+        let mut ev = [0u8; EVENT_SIZE];
+        loop {
+            recv.read_exact(&mut ev).await?;
+            match ev[0] {
+                EV_KEYFRAME => unsafe { rd_server_keyframe() },
+                _ => unsafe { rd_server_inject(ev.as_ptr()) },
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
+
+    // Lower the bitrate when frames are dropped, raise it back slowly while they aren't.
+    let rate_task = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut clean = 0;
+        let mut last = DROPS.load(Relaxed);
+        loop {
+            tick.tick().await;
+            let d = DROPS.load(Relaxed);
+            let old = bitrate;
+            if d != last {
+                bitrate = (bitrate as f64 * 0.7) as u32;
+                clean = 0;
+            } else {
+                clean += 1;
+                if clean >= 3 {
+                    bitrate = (bitrate as f64 * 1.15) as u32;
+                }
+            }
+            bitrate = bitrate.clamp(1_500_000, o.max_bitrate);
+            if bitrate != old {
+                unsafe { rd_server_set_bitrate(bitrate) };
+            }
+            last = d;
+        }
+    };
+
+    tokio::select! {
+        r = video_task => r,
+        r = input_task => r,
+        _ = rate_task => Ok(()),
+        e = conn.closed() => Err(e.into()),
+    }
+}

@@ -1,0 +1,313 @@
+// The Mac being controlled: ScreenCaptureKit -> VideoToolbox H.264, and CGEvent input.
+#import <AppKit/AppKit.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreMedia/CoreMedia.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include "rd.h"
+
+static rd_frame_cb g_cb;
+static dispatch_queue_t g_queue;
+static VTCompressionSessionRef g_enc;
+static SCStream *g_stream;
+static id g_output;
+static CVPixelBufferRef g_last;   // re-encoded when a keyframe is needed and the screen is still
+static volatile int g_force_key;
+static CGRect g_bounds;           // the captured display, in global points
+static IOPMAssertionID g_awake;
+
+// ---- Encoding ----
+
+static void enc_done(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
+    rd_frame_cb cb = g_cb;
+    if (status != noErr || !sb || !cb || !CMSampleBufferDataIsReady(sb)) return;
+    int key = 1;
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    if (atts && CFArrayGetCount(atts) > 0) {
+        CFDictionaryRef a = CFArrayGetValueAtIndex(atts, 0);
+        CFBooleanRef notSync;
+        if (CFDictionaryGetValueIfPresent(a, kCMSampleAttachmentKey_NotSync, (const void **)&notSync) &&
+            CFBooleanGetValue(notSync)) key = 0;
+    }
+    const uint8_t *sps = NULL, *pps = NULL;
+    size_t spsLen = 0, ppsLen = 0;
+    if (key) {
+        CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, &sps, &spsLen, NULL, NULL);
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 1, &pps, &ppsLen, NULL, NULL);
+    }
+    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+    size_t len = CMBlockBufferGetDataLength(bb);
+    char *ptr = NULL;
+    if (CMBlockBufferIsRangeContiguous(bb, 0, len) &&
+        CMBlockBufferGetDataPointer(bb, 0, NULL, NULL, &ptr) == kCMBlockBufferNoErr) {
+        cb((const uint8_t *)ptr, len, key, sps, spsLen, pps, ppsLen);
+    } else {
+        uint8_t *copy = malloc(len);
+        CMBlockBufferCopyDataBytes(bb, 0, len, copy);
+        cb(copy, len, key, sps, spsLen, pps, ppsLen);
+        free(copy);
+    }
+}
+
+static void set_prop(CFStringRef key, CFTypeRef value) {
+    VTSessionSetProperty(g_enc, key, value);
+}
+
+static int make_encoder(int w, int h, int fps, int bitrate) {
+    NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES};
+    OSStatus st = VTCompressionSessionCreate(NULL, w, h, kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec,
+                                             NULL, NULL, enc_done, NULL, &g_enc);
+    if (st != noErr) {
+        NSLog(@"remote-desk: no low-latency encoder (%d), using the regular one", (int)st);
+        st = VTCompressionSessionCreate(NULL, w, h, kCMVideoCodecType_H264, NULL, NULL, NULL, enc_done, NULL, &g_enc);
+    }
+    if (st != noErr) return (int)st;
+    set_prop(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    set_prop(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel);
+    set_prop(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    set_prop(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@60);
+    set_prop(kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
+    set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bitrate));
+    VTCompressionSessionPrepareToEncodeFrames(g_enc);
+    return 0;
+}
+
+static void encode(CVPixelBufferRef pb) {
+    if (!g_enc) return;
+    NSDictionary *opts = nil;
+    if (g_force_key) {
+        g_force_key = 0;
+        opts = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+    }
+    CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
+    VTCompressionSessionEncodeFrame(g_enc, pb, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)opts, NULL, NULL);
+}
+
+// ---- Capture ----
+
+@interface RDOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@end
+
+@implementation RDOutput
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeScreen) return;
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    if (!atts || CFArrayGetCount(atts) == 0) return;
+    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(atts, 0);
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if (!status || status.integerValue != SCFrameStatusComplete) return;   // idle: the screen didn't change
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+    if (!pb) return;
+    CVPixelBufferRetain(pb);
+    if (g_last) CVPixelBufferRelease(g_last);
+    g_last = pb;
+    encode(pb);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    NSLog(@"remote-desk: capture stopped: %@", error);
+}
+@end
+
+int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, rd_frame_cb cb,
+                        uint32_t *outW, uint32_t *outH) {
+    if (!CGPreflightScreenCaptureAccess()) {
+        CGRequestScreenCaptureAccess();
+        return -1;
+    }
+    if (!g_queue) g_queue = dispatch_queue_create("remote-desk.capture", DISPATCH_QUEUE_SERIAL);
+
+    __block SCDisplay *display = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
+        if (err) NSLog(@"remote-desk: %@", err);
+        for (SCDisplay *d in content.displays)
+            if (d.displayID == CGMainDisplayID()) display = d;
+        if (!display) display = content.displays.firstObject;
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (!display) return -2;
+
+    CGDirectDisplayID did = display.displayID;
+    g_bounds = CGDisplayBounds(did);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+    size_t w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    if (w > maxWidth) { h = h * maxWidth / w; w = maxWidth; }
+    w &= ~(size_t)1; h &= ~(size_t)1;
+
+    __block int rc = 0;
+    dispatch_sync(g_queue, ^{ rc = make_encoder((int)w, (int)h, (int)fps, (int)bitrate); });
+    if (rc) return -3;
+
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.width = w;
+    cfg.height = h;
+    cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    cfg.showsCursor = NO;   // the client draws its own cursor, without the round trip
+    cfg.queueDepth = 5;
+
+    g_cb = cb;
+    g_force_key = 1;
+    g_output = [RDOutput new];
+    g_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:g_output];
+    NSError *err = nil;
+    if (![g_stream addStreamOutput:g_output type:SCStreamOutputTypeScreen sampleHandlerQueue:g_queue error:&err]) {
+        NSLog(@"remote-desk: %@", err);
+        return -4;
+    }
+    [g_stream startCaptureWithCompletionHandler:^(NSError *e) {
+        if (e) { NSLog(@"remote-desk: %@", e); rc = -5; }
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (rc) return rc;
+
+    // Keep the display awake while someone is connected: a sleeping display sends no frames.
+    IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                                CFSTR("Remote Desk session"), &g_awake);
+    *outW = (uint32_t)w;
+    *outH = (uint32_t)h;
+    return 0;
+}
+
+void rd_server_stop(void) {
+    g_cb = NULL;
+    if (g_stream) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [g_stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(sem); }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        g_stream = nil;
+        g_output = nil;
+    }
+    if (g_queue) dispatch_sync(g_queue, ^{
+        if (g_enc) {
+            VTCompressionSessionInvalidate(g_enc);
+            CFRelease(g_enc);
+            g_enc = NULL;
+        }
+        if (g_last) { CVPixelBufferRelease(g_last); g_last = NULL; }
+    });
+    if (g_awake) { IOPMAssertionRelease(g_awake); g_awake = 0; }
+}
+
+void rd_server_keyframe(void) {
+    g_force_key = 1;
+    if (g_queue) dispatch_async(g_queue, ^{ if (g_force_key && g_last) encode(g_last); });
+}
+
+void rd_server_set_bitrate(uint32_t bps) {
+    if (g_queue) dispatch_async(g_queue, ^{
+        if (g_enc) set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bps));
+    });
+}
+
+// ---- Input ----
+
+static CGEventSourceRef g_src;
+static uint32_t g_buttons;        // bit per held button
+static uint8_t g_keys[128];       // held keys, released when the client goes away
+static CGPoint g_pos;
+static double g_accX, g_accY;     // scroll remainders
+
+static CGPoint to_point(float x, float y) {
+    x = x < 0 ? 0 : x > 0.9999f ? 0.9999f : x;
+    y = y < 0 ? 0 : y > 0.9999f ? 0.9999f : y;
+    return CGPointMake(g_bounds.origin.x + x * g_bounds.size.width, g_bounds.origin.y + y * g_bounds.size.height);
+}
+
+static void post(CGEventRef e) {
+    if (!e) return;
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+static void mouse_button(int button, int down, int clicks) {
+    CGEventType t;
+    CGMouseButton b;
+    if (button == 0) { t = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp; b = kCGMouseButtonLeft; }
+    else if (button == 1) { t = down ? kCGEventRightMouseDown : kCGEventRightMouseUp; b = kCGMouseButtonRight; }
+    else { t = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp; b = (CGMouseButton)button; }
+    if (down) g_buttons |= 1u << button; else g_buttons &= ~(1u << button);
+    CGEventRef e = CGEventCreateMouseEvent(g_src, t, g_pos, b);
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks > 0 ? clicks : 1);
+    if (button >= 2) CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, button);
+    post(e);
+}
+
+static void key(int code, int down, uint64_t flags, int repeat) {
+    CGEventRef e = CGEventCreateKeyboardEvent(g_src, (CGKeyCode)code, down);
+    CGEventSetFlags(e, (CGEventFlags)flags);
+    if (repeat) CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
+    post(e);
+    if (code < 128) g_keys[code] = down;
+}
+
+void rd_server_inject(const uint8_t *raw) {
+    rd_event ev;
+    memcpy(&ev, raw, sizeof ev);
+    if (!g_src) g_src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    switch (ev.type) {
+    case RD_EV_MOVE: {
+        g_pos = to_point(ev.x, ev.y);
+        CGEventType t = kCGEventMouseMoved;
+        CGMouseButton b = kCGMouseButtonLeft;
+        if (g_buttons & 1) t = kCGEventLeftMouseDragged;
+        else if (g_buttons & 2) { t = kCGEventRightMouseDragged; b = kCGMouseButtonRight; }
+        else if (g_buttons) { t = kCGEventOtherMouseDragged; b = kCGMouseButtonCenter; }
+        post(CGEventCreateMouseEvent(g_src, t, g_pos, b));
+        break;
+    }
+    case RD_EV_BUTTON:
+        g_pos = to_point(ev.x, ev.y);
+        if (ev.button < 32) mouse_button(ev.button, ev.down, ev.clicks);
+        break;
+    case RD_EV_SCROLL: {
+        g_accX += ev.x;
+        g_accY += ev.y;
+        int32_t dx = (int32_t)g_accX, dy = (int32_t)g_accY;
+        g_accX -= dx;
+        g_accY -= dy;
+        CGEventRef e = CGEventCreateScrollWheelEvent2(
+            g_src, ev.precise ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 2, dy, dx, 0);
+        if (!e) break;
+        CGEventSetLocation(e, g_pos);
+        if (ev.precise) CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+        if (ev.phase) CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, ev.phase);
+        if (ev.momentum) CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, ev.momentum);
+        post(e);
+        break;
+    }
+    case RD_EV_KEY:
+        key(ev.keycode, ev.down, ev.flags, ev.clicks);
+        break;
+    case RD_EV_RELEASE_ALL:
+        if (!g_src) break;
+        for (int c = 0; c < 128; c++)
+            if (g_keys[c]) key(c, 0, 0, 0);
+        for (int b = 0; b < 32; b++)
+            if (g_buttons & (1u << b)) mouse_button(b, 0, 1);
+        break;
+    }
+}
+
+// ---- Process ----
+
+// 1: screen recording allowed, 2: accessibility (input) allowed. Asks for what's missing.
+int32_t rd_server_check(void) {
+    int r = 0;
+    if (CGPreflightScreenCaptureAccess()) r |= 1; else CGRequestScreenCaptureAccess();
+    NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+    if (AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts)) r |= 2;
+    return r;
+}
+
+void rd_server_main_loop(void) {
+    NSApplicationLoad();
+    CFRunLoopRun();
+}
