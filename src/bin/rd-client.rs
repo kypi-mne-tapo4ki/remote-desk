@@ -115,7 +115,8 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     let w = u32::from_le_bytes(size[..4].try_into()?);
     let h = u32::from_le_bytes(size[4..].try_into()?);
     unsafe { rd_client_set_size(w, h) };
-    status(&format!("{host}, {w}×{h}"));
+    let title = format!("{host}, {w}×{h}");
+    status(&title);
 
     while rx.try_recv().is_ok() {} // input from before this connection
     let input_task = async {
@@ -128,7 +129,14 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     let video_task = async {
         let mut video = conn.accept_uni().await?;
         let mut buf = Vec::new();
+        let (mut frames, mut bytes, mut since) = (0u32, 0usize, std::time::Instant::now());
         loop {
+            let secs = since.elapsed().as_secs_f64();
+            if secs >= 1.0 {
+                let rtt = conn.rtt().as_millis();
+                status(&format!("{title} · {:.0} к/с · {:.1} Мбит/с · {rtt} мс", frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6));
+                (frames, bytes, since) = (0, 0, std::time::Instant::now());
+            }
             let mut hdr = [0u8; 5];
             video.read_exact(&mut hdr).await?;
             let len = u32::from_le_bytes(hdr[1..].try_into()?) as usize;
@@ -137,6 +145,8 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
             }
             buf.resize(len, 0);
             video.read_exact(&mut buf).await?;
+            frames += 1;
+            bytes += len + 5;
             if hdr[0] != 1 {
                 continue;
             }

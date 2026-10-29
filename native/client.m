@@ -248,6 +248,9 @@ static NSMenuItem *item(NSString *title, SEL action, NSString *key) {
 void rd_client_init(rd_input_cb cb) {
     g_send = cb;
     [NSApplication sharedApplication];
+    // One mouse event per display frame is the default; the trackpad gives more, and each one
+    // sent makes dragging and hovering on the remote Mac smoother.
+    [NSEvent setMouseCoalescingEnabled:NO];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     g_app = [RDApp new];
     NSApp.delegate = g_app;
