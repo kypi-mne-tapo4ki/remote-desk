@@ -4,6 +4,8 @@
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #include "rd.h"
 
 static rd_input_cb g_send;
@@ -267,6 +269,7 @@ static void held(rd_event *ev) {
 // ---- App ----
 
 @interface RDApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
+- (void)toggleSharp:(NSMenuItem *)sender;
 @end
 
 @implementation RDApp
@@ -302,6 +305,11 @@ void rd_client_init(rd_input_cb cb) {
     toggle.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
     toggle.target = g_app;
     [appMenu addItem:toggle];
+    NSMenuItem *sharp = item(@"Максимальная чёткость на зарядке", @selector(toggleSharp:), @"");
+    sharp.target = g_app;
+    sharp.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"sharpOnPower"] ? NSControlStateValueOn : NSControlStateValueOff;
+    sharp.toolTip = @"От сети: полное разрешение, его декодирует процессор. От батареи: столько, сколько тянет видеочип.";
+    [appMenu addItem:sharp];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItem:item(@"Выйти из Remote Desk", @selector(terminate:), @"q")];
     appItem.submenu = appMenu;
@@ -351,15 +359,54 @@ int32_t rd_client_ask(char *host, size_t hostCap, char *token, size_t tokenCap) 
     return 1;
 }
 
+static volatile int g_reconnect;   // 1: the GPU refused this size, 2: the sharpness setting changed
+
+static BOOL on_power(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return YES;   // a Mac without a battery
+    CFStringRef type = IOPSGetProvidingPowerSourceType(info);
+    BOOL ac = !type || CFStringCompare(type, CFSTR(kIOPMACPowerKey), 0) == kCFCompareEqualTo;
+    CFRelease(info);
+    return ac;
+}
+
+// Full resolution decoded by the CPU, when asked for and plugged in; else what the GPU decodes.
+static BOOL sharp_now(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"sharpOnPower"] && on_power();
+}
+
+static void recheck_sharp(void) {
+    static int was = -1;
+    int now = sharp_now();
+    if (was >= 0 && now != was) g_reconnect = 2;
+    was = now;
+}
+
+static void power_changed(void *ctx) {
+    recheck_sharp();
+}
+
+@implementation RDApp (Sharp)
+- (void)toggleSharp:(NSMenuItem *)sender {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL on = ![d boolForKey:@"sharpOnPower"];
+    [d setBool:on forKey:@"sharpOnPower"];
+    sender.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    recheck_sharp();
+}
+@end
+
 // The widest picture worth sending: this Mac's screen in pixels (Retina counts double). More
 // than that only costs decoding and looks no sharper.
 uint32_t rd_client_screen_width(void) {
     __block CGFloat w = 0;
+    __block BOOL sharp = NO;
     dispatch_sync(dispatch_get_main_queue(), ^{
         for (NSScreen *s in NSScreen.screens) w = MAX(w, s.frame.size.width * s.backingScaleFactor);
+        sharp = sharp_now();
     });
     NSInteger hw = [[NSUserDefaults standardUserDefaults] integerForKey:@"hwMaxWidth"];
-    if (hw > 0 && w > hw) w = hw;
+    if (!sharp && hw > 0 && w > hw) w = hw;
     return (uint32_t)w;
 }
 
@@ -371,11 +418,9 @@ void rd_client_screen_points(uint32_t *w, uint32_t *h) {
     *h = (uint32_t)s.height;
 }
 
-static volatile int g_smaller;   // the GPU refused this size: reconnect asking for less
-
-int32_t rd_client_wants_smaller(void) {
-    int r = g_smaller;
-    g_smaller = 0;
+int32_t rd_client_wants_reconnect(void) {
+    int r = g_reconnect;
+    g_reconnect = 0;
     return r;
 }
 
@@ -459,9 +504,11 @@ static BOOL make_decoder(CMVideoFormatDescriptionRef fmt) {
         // Older GPUs (a MacBook Pro 2015's) decode H.264 only up to 1920×1080: software decoding
         // above that costs a core and the battery, so remember the limit and ask for it.
         CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
-        if (dim.width > 1920) {
+        __block BOOL sharp = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{ sharp = sharp_now(); });
+        if (dim.width > 1920 && !sharp) {
             [[NSUserDefaults standardUserDefaults] setInteger:1920 forKey:@"hwMaxWidth"];
-            g_smaller = 1;
+            g_reconnect = 1;
         }
     }
     VTSessionSetProperty(g_dec, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -536,5 +583,8 @@ void rd_client_run(void) {
     [NSApp activateIgnoringOtherApps:YES];
     watch_keys();
     update_hotkeys();
+    recheck_sharp();
+    CFRunLoopSourceRef power = IOPSNotificationCreateRunLoopSource(power_changed, NULL);
+    if (power) CFRunLoopAddSource(CFRunLoopGetMain(), power, kCFRunLoopDefaultMode);
     [NSApp run];
 }

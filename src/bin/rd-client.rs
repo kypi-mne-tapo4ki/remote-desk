@@ -20,7 +20,7 @@ extern "C" {
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
     fn rd_client_screen_points(w: *mut u32, h: *mut u32);
-    fn rd_client_wants_smaller() -> i32;
+    fn rd_client_wants_reconnect() -> i32;
     fn rd_client_set_size(w: u32, h: u32);
     fn rd_client_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize);
     fn rd_client_run();
@@ -108,6 +108,16 @@ async fn keep_connected(host: String, keys: Keys, mut rx: mpsc::UnboundedReceive
             offline("Неверный ключ.\nЗакройте Remote Desk, откройте снова и введите ключ, который показал сервер.");
             return;
         }
+        if let Some(note) = [("smaller picture", "Переключаюсь на разрешение, которое видеочип декодирует сам…"),
+                             ("sharpness changed", "Меняю чёткость…")]
+            .iter()
+            .find(|(k, _)| format!("{e:#}").contains(k))
+            .map(|(_, v)| v)
+        {
+            offline(note);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        }
         let reason = why(&e);
         status("Нет связи, переподключаюсь…");
         offline(&format!("Нет связи с {host}\n{reason}\n\nПереподключаюсь…"));
@@ -190,8 +200,10 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
             buf.resize(len, 0);
             video.read_exact(&mut buf).await?;
             frames += 1;
-            if unsafe { rd_client_wants_smaller() } != 0 {
-                bail!("smaller picture");
+            match unsafe { rd_client_wants_reconnect() } {
+                0 => {}
+                1 => bail!("smaller picture"),
+                _ => bail!("sharpness changed"),
             }
             bytes += len + 5;
             if hdr[0] != 1 {
