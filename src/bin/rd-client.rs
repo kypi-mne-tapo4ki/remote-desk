@@ -16,6 +16,7 @@ extern "C" {
     fn rd_client_init(cb: InputCb);
     fn rd_client_ask(host: *mut c_char, host_cap: usize, token: *mut c_char, token_cap: usize) -> i32;
     fn rd_client_status(msg: *const c_char);
+    fn rd_client_screen_width() -> u32;
     fn rd_client_set_size(w: u32, h: u32);
     fn rd_client_frame(data: *const u8, len: usize, key: i32, sps: *const u8, sps_len: usize, pps: *const u8, pps_len: usize);
     fn rd_client_run();
@@ -104,7 +105,9 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     };
 
     let (mut send, mut recv) = conn.open_bi().await?;
-    send.write_all(&keys.auth).await?;
+    let mut hello = keys.auth.to_vec();
+    hello.extend_from_slice(&unsafe { rd_client_screen_width() }.to_le_bytes());
+    send.write_all(&hello).await?;
     let mut ok = [0u8; 1];
     recv.read_exact(&mut ok).await.context("неверный ключ")?;
     if ok[0] != 1 {

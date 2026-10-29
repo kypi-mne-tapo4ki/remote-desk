@@ -1,7 +1,8 @@
 //! What the server and the client share: the wire format and the QUIC setup.
 //!
 //! Wire format, after QUIC's own encryption:
-//! - The client opens a bidirectional stream and sends its 32-byte proof (`keys`). The server answers
+//! - The client opens a bidirectional stream and sends its 32-byte proof (`keys`)
+//!   and `u32 screen width`. The server answers
 //!   `u8 ok, u32 width, u32 height`; then the client sends 32-byte input events (`native/rd.h`).
 //! - The server opens a unidirectional stream of frames: `u8 1, u32 len, payload`, where payload is
 //!   `u8 key, u16 sps_len, sps, u16 pps_len, pps, AVCC data`.

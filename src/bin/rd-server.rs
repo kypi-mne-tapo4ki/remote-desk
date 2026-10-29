@@ -192,7 +192,12 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     let _session = Session;
 
     let mut bitrate = o.max_bitrate / 2;
-    let (max_width, fps) = (o.max_width, o.fps);
+    // The client says how wide its screen is; a wider picture only costs it decoding.
+    let mut want = [0u8; 4];
+    recv.read_exact(&mut want).await?;
+    let want = u32::from_le_bytes(want);
+    let max_width = if want >= 640 { o.max_width.min(want) } else { o.max_width };
+    let fps = o.fps;
     let (w, h, rc) = tokio::task::spawn_blocking(move || {
         let (mut w, mut h) = (0u32, 0u32);
         let rc = unsafe { rd_server_start(max_width, fps, bitrate, on_frame, &mut w, &mut h) };

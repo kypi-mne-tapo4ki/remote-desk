@@ -314,6 +314,16 @@ int32_t rd_client_ask(char *host, size_t hostCap, char *token, size_t tokenCap) 
     return 1;
 }
 
+// The widest picture worth sending: this Mac's screen in points. More pixels than that only
+// cost decoding and look no sharper in a window.
+uint32_t rd_client_screen_width(void) {
+    __block CGFloat w = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        for (NSScreen *s in NSScreen.screens) w = MAX(w, s.frame.size.width);
+    });
+    return (uint32_t)w;
+}
+
 void rd_client_status(const char *msg) {
     NSString *s = [NSString stringWithUTF8String:msg];
     dispatch_async(dispatch_get_main_queue(), ^{
