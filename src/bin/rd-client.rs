@@ -201,11 +201,6 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
             buf.resize(len, 0);
             video.read_exact(&mut buf).await?;
             frames += 1;
-            match unsafe { rd_client_wants_reconnect() } {
-                0 => {}
-                1 => bail!("smaller picture"),
-                _ => bail!("sharpness changed"),
-            }
             bytes += len + 5;
             if hdr[0] != 1 {
                 continue;
@@ -232,10 +227,27 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         Ok::<_, anyhow::Error>(())
     };
 
+    // Plugging in, unplugging or the GPU refusing a size: start over at another size. On a timer,
+    // since a still screen sends no frames to notice it by.
+    let resize_task = async {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tick.tick().await;
+            match unsafe { rd_client_wants_reconnect() } {
+                0 => {}
+                1 => bail!("smaller picture"),
+                _ => bail!("sharpness changed"),
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
+
     tokio::select! {
         r = input_task => r,
         r = video_task => r,
         r = clip_task => r,
+        r = resize_task => r,
         r = clip_out(&conn) => r,
     }
 }
