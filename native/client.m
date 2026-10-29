@@ -16,7 +16,9 @@ static AVSampleBufferDisplayLayer *g_layer;
 static CMVideoFormatDescriptionRef g_fmt;   // only touched on the network thread
 static CGSize g_video = {1280, 800};
 static BOOL g_capture = YES;                // keys, ⌘Tab included, go to the remote Mac
-static BOOL g_swallow_r;                    // the R of ⌃⌥⌘R
+static int64_t g_swallow = -1;              // the key of a ⌃⌥⌘ shortcut of ours: its release stays here too
+static NSString *g_progress = @"";          // a file transfer, in the title
+static BOOL g_offline = YES;                // the note over the picture is about the connection
 static volatile int g_want_key;
 static NSString *g_status = @"Подключение…";
 static VTDecompressionSessionRef g_dec;     // network thread
@@ -37,7 +39,8 @@ static void send_type(uint8_t type) {
 
 static void update_title(void) {
     NSString *keys = g_capture ? @"клавиатура у удалённого Mac" : @"клавиатура у этого Mac";
-    g_window.title = [NSString stringWithFormat:@"Remote Desk: %@%@ · %@ (⌃⌥⌘R)", g_status, g_decoder, keys];
+    NSString *p = g_progress.length ? [@" · " stringByAppendingString:g_progress] : @"";
+    g_window.title = [NSString stringWithFormat:@"Remote Desk: %@%@%@ · %@ (⌃⌥⌘R)", g_status, g_decoder, p, keys];
 }
 
 // Private, but what remote desktop apps use: without it this Mac acts on ⌘Tab, ⌃Space and other
@@ -84,13 +87,15 @@ static BOOL ours(void) {
 
 static BOOL forward_key(CGEventType type, int64_t code, CGEventFlags fl, BOOL repeat) {
     const CGEventFlags hot = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
-    if (type == kCGEventKeyDown && code == 15 && (fl & hot) == hot) {
-        g_swallow_r = YES;
-        set_capture(!g_capture);
+    // ⌃⌥⌘R: keys to this Mac or the remote one. ⌃⌥⌘F: full screen.
+    if (type == kCGEventKeyDown && (code == 15 || code == 3) && (fl & hot) == hot) {
+        g_swallow = code;
+        if (code == 15) set_capture(!g_capture);
+        else if (!repeat) [g_window toggleFullScreen:nil];
         return YES;
     }
-    if (type == kCGEventKeyUp && code == 15 && g_swallow_r) {
-        g_swallow_r = NO;
+    if (type == kCGEventKeyUp && code == g_swallow) {
+        g_swallow = -1;
         return YES;
     }
     if (!g_capture) return NO;
@@ -176,13 +181,42 @@ static void set_note(NSString *text) {
 
 void rd_client_offline(const char *msg) {
     NSString *s = [NSString stringWithUTF8String:msg];
-    dispatch_async(dispatch_get_main_queue(), ^{ set_note(s); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_offline = YES;
+        set_note(s);
+    });
+}
+
+// A hint over the picture for a moment, unless the connection's note is up.
+static void hint(NSString *s) {
+    if (g_offline) return;
+    set_note(s);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!g_offline) set_note(nil);
+    });
+}
+
+void rd_client_progress(const char *msg) {
+    NSString *s = [NSString stringWithUTF8String:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_progress = s;
+        update_title();
+    });
+}
+
+// Files dropped on the window go to the remote Mac's Downloads.
+static void (*g_drop)(const char *zip);
+extern NSString *rd_zip_files(NSArray<NSURL *> *urls);
+
+void rd_client_on_drop(void (*cb)(const char *zip)) {
+    g_drop = cb;
 }
 
 static void send_sound_state(void);
 
 void rd_client_online(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        g_offline = NO;
         set_note(nil);
         send_sound_state();
     });
@@ -199,6 +233,22 @@ void rd_client_online(void) {
 
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    return g_offline ? NSDragOperationNone : NSDragOperationCopy;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+                                                                    options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (!urls.count || !g_drop) return NO;
+    hint(@"Отправляю файлы в «Загрузки» удалённого Mac…");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *zip = rd_zip_files(urls);
+        if (zip) g_drop(zip.fileSystemRepresentation);
+    });
+    return YES;
+}
 
 - (void)updateTrackingAreas {
     if (_area) [self removeTrackingArea:_area];
@@ -292,6 +342,11 @@ static void held(rd_event *ev) {
 - (void)applicationWillTerminate:(NSNotification *)n { g_capture = NO; update_hotkeys(); }
 - (void)windowDidResignKey:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); update_hotkeys(); }
 - (void)windowDidBecomeKey:(NSNotification *)n { update_hotkeys(); }
+// Full screen without this Mac's menu bar and Dock: the remote Mac's own are at the edges.
+- (NSApplicationPresentationOptions)window:(NSWindow *)w willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)o {
+    return NSApplicationPresentationFullScreen | NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)n { hint(@"⌃⌥⌘F — выйти из полноэкранного режима"); }
 - (void)toggleCapture:(id)sender { set_capture(!g_capture); }
 @end
 
@@ -327,6 +382,9 @@ void rd_client_init(rd_input_cb cb) {
     sound.target = g_app;
     sound.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"soundOff"] ? NSControlStateValueOff : NSControlStateValueOn;
     [appMenu addItem:sound];
+    NSMenuItem *full = item(@"Во весь экран", @selector(toggleFullScreen:), @"f");
+    full.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    [appMenu addItem:full];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItem:item(@"Выйти из Remote Desk", @selector(terminate:), @"q")];
     appItem.submenu = appMenu;
@@ -794,6 +852,7 @@ void rd_client_run(void) {
     [g_layer addSublayer:g_dim];
     v.layer = g_layer;
     v.wantsLayer = YES;
+    [v registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     g_window.contentView = v;
     [g_window makeFirstResponder:v];
     [g_window center];

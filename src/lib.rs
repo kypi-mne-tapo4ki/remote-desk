@@ -11,6 +11,7 @@
 //! - Clipboard, both ways: one more unidirectional stream per copy, `u8 kind (1 text, 2 PNG), data`.
 //! - The pointer's shape, server to client, the same way: `u8 3, f32 hot x, hot y, width, height`
 //!   (points), PNG.
+//! - Files, both ways: `u8 5, u8 why (1 copied, 2 dropped), u64 size`, the files zipped by ditto.
 
 use std::{sync::Arc, time::Duration};
 
@@ -75,6 +76,105 @@ extern "C" {
     fn rd_clip_poll(data: *mut *mut u8, len: *mut usize, kind: *mut i32) -> i32;
     pub fn rd_clip_free(data: *mut u8);
     fn rd_clip_set(data: *const u8, len: usize, kind: i32);
+    fn rd_files_received(zip: *const std::ffi::c_char, why: i32);
+}
+
+pub const FILES_COPIED: u8 = 1;
+pub const FILES_DROPPED: u8 = 2;
+
+static PROGRESS: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Where file transfers say how far they got (the client's title); nowhere by default.
+pub fn on_progress(f: fn(&str)) {
+    let _ = PROGRESS.set(f);
+}
+
+fn progress(what: &str, done: u64, size: u64) {
+    if let Some(f) = PROGRESS.get() {
+        if done >= size {
+            f("");
+        } else {
+            f(&format!("{what}: {}%", done * 100 / size.max(1)));
+        }
+    }
+}
+
+/// Sends the zip at `zip` (made by `rd_clip_poll` or a drop) and deletes it. Behind the video:
+/// a big copy mustn't freeze the picture.
+pub async fn send_files(conn: &quinn::Connection, zip: &str, why: u8) -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let r = async {
+        let mut f = tokio::fs::File::open(zip).await?;
+        let size = f.metadata().await?.len();
+        let mut s = conn.open_uni().await?;
+        s.set_priority(-10)?;
+        s.write_all(&[5, why]).await?;
+        s.write_all(&size.to_le_bytes()).await?;
+        let mut buf = vec![0u8; 256 << 10];
+        let (mut sent, mut shown) = (0u64, u64::MAX);
+        loop {
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            s.write_all(&buf[..n]).await?;
+            sent += n as u64;
+            if sent * 100 / size.max(1) != shown {
+                shown = sent * 100 / size.max(1);
+                progress("Отправка файлов", sent, size);
+            }
+        }
+        s.finish()?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    progress("", 1, 1);
+    let _ = std::fs::remove_file(zip);
+    r
+}
+
+async fn recv_files(mut s: quinn::RecvStream) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut h = [0u8; 9];
+    s.read_exact(&mut h).await?;
+    let why = h[0];
+    let size = u64::from_le_bytes(h[1..].try_into()?);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let path = std::env::temp_dir().join(format!("remote-desk-in-{nanos}.zip"));
+    let r = async {
+        let mut f = tokio::fs::File::create(&path).await?;
+        let (mut got, mut shown) = (0u64, u64::MAX);
+        while let Some(chunk) = s.read_chunk(1 << 20, true).await? {
+            f.write_all(&chunk.bytes).await?;
+            got += chunk.bytes.len() as u64;
+            if got * 100 / size.max(1) != shown {
+                shown = got * 100 / size.max(1);
+                progress("Получение файлов", got, size);
+            }
+        }
+        f.flush().await?;
+        let c = std::ffi::CString::new(path.to_string_lossy().as_bytes())?;
+        tokio::task::spawn_blocking(move || unsafe { rd_files_received(c.as_ptr(), why as i32) }).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    progress("", 1, 1);
+    let _ = std::fs::remove_file(&path);
+    r
+}
+
+/// A stream the other Mac opened: files are taken care of here; anything else comes back whole
+/// (`u8 kind, data`) for the caller.
+pub async fn take_stream(mut s: quinn::RecvStream) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut kind = [0u8; 1];
+    s.read_exact(&mut kind).await?;
+    if kind[0] == 5 {
+        recv_files(s).await?;
+        return Ok(None);
+    }
+    let mut d = kind.to_vec();
+    d.extend(s.read_to_end(CLIP_MAX + 1).await?);
+    Ok(Some(d))
 }
 
 const CLIP_MAX: usize = 32 << 20;
@@ -94,7 +194,15 @@ pub async fn clip_out(conn: &quinn::Connection) -> anyhow::Result<()> {
             Some((kind as u8, data))
         })
         .await?;
-        if let Some((kind, data)) = copied {
+        if let Some((5, path)) = &copied {
+            // Files copied in the Finder: zipped already, sent on the side.
+            let (conn, path) = (conn.clone(), String::from_utf8_lossy(path).into_owned());
+            tokio::spawn(async move {
+                if let Err(e) = send_files(&conn, &path, FILES_COPIED).await {
+                    eprintln!("Файлы: {e:#}");
+                }
+            });
+        } else if let Some((kind, data)) = copied {
             let mut s = conn.open_uni().await?;
             s.write_all(&[kind]).await?;
             s.write_all(&data).await?;
@@ -103,10 +211,11 @@ pub async fn clip_out(conn: &quinn::Connection) -> anyhow::Result<()> {
     }
 }
 
-/// Puts what the other Mac copied on this one's clipboard.
-pub async fn clip_in(mut s: quinn::RecvStream) -> anyhow::Result<()> {
-    let d = s.read_to_end(CLIP_MAX + 1).await?;
-    clip_set(&d).await;
+/// Puts what the other Mac copied on this one's clipboard (or its files in Downloads).
+pub async fn clip_in(s: quinn::RecvStream) -> anyhow::Result<()> {
+    if let Some(d) = take_stream(s).await? {
+        clip_set(&d).await;
+    }
     Ok(())
 }
 

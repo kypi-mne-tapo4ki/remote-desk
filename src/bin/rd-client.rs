@@ -20,6 +20,8 @@ extern "C" {
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
     fn rd_client_build() -> u32;
+    fn rd_client_progress(msg: *const c_char);
+    fn rd_client_on_drop(cb: extern "C" fn(*const c_char));
     fn rd_client_audio(d: *const u8, len: usize);
     fn rd_client_update(zip: *const u8, len: usize);
     fn rd_client_cursor(png: *const u8, len: usize, hx: f32, hy: f32, w: f32, h: f32);
@@ -32,6 +34,19 @@ extern "C" {
 }
 
 static INPUT: OnceLock<mpsc::UnboundedSender<[u8; EVENT_SIZE]>> = OnceLock::new();
+static DROPPED: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
+
+extern "C" fn on_drop(zip: *const c_char) {
+    let path = unsafe { CStr::from_ptr(zip) }.to_string_lossy().into_owned();
+    if let Some(tx) = DROPPED.get() {
+        let _ = tx.send(path);
+    }
+}
+
+fn show_progress(s: &str) {
+    let c = CString::new(s).unwrap_or_default();
+    unsafe { rd_client_progress(c.as_ptr()) };
+}
 
 extern "C" fn on_input(ev: *const u8) {
     let mut e = [0u8; EVENT_SIZE];
@@ -75,7 +90,11 @@ fn status(s: &str) {
 }
 
 fn main() -> Result<()> {
-    unsafe { rd_client_init(on_input) };
+    unsafe {
+        rd_client_init(on_input);
+        rd_client_on_drop(on_drop);
+    }
+    on_progress(show_progress);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (host, key) = if args.len() >= 2 {
         (args[0].clone(), args[1].clone())
@@ -91,20 +110,22 @@ fn main() -> Result<()> {
 
     let (tx, rx) = mpsc::unbounded_channel();
     INPUT.set(tx).ok();
+    let (tx, dropped) = mpsc::unbounded_channel();
+    DROPPED.set(tx).ok();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio");
-        rt.block_on(keep_connected(host, keys(&key), rx));
+        rt.block_on(keep_connected(host, keys(&key), rx, dropped));
     });
     unsafe { rd_client_run() };
     Ok(())
 }
 
-async fn keep_connected(host: String, keys: Keys, mut rx: mpsc::UnboundedReceiver<[u8; EVENT_SIZE]>) {
+async fn keep_connected(host: String, keys: Keys, mut rx: mpsc::UnboundedReceiver<[u8; EVENT_SIZE]>, mut dropped: mpsc::UnboundedReceiver<String>) {
     let keys = Arc::new(keys);
     offline(&format!("Подключение к {host}…"));
     loop {
         status("Подключение…");
-        let e = match session(&host, &keys, &mut rx).await {
+        let e = match session(&host, &keys, &mut rx, &mut dropped).await {
             Ok(()) => anyhow::anyhow!("closed"),
             Err(e) => e,
         };
@@ -142,7 +163,7 @@ async fn resolve(host: &str) -> Result<SocketAddr> {
     addrs.next().with_context(|| format!("не найден {host}"))
 }
 
-async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<[u8; EVENT_SIZE]>) -> Result<()> {
+async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<[u8; EVENT_SIZE]>, dropped: &mut mpsc::UnboundedReceiver<String>) -> Result<()> {
     let addr = resolve(host).await?;
     let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let mut endpoint = quinn::Endpoint::client(bind)?;
@@ -223,9 +244,16 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     // clipboard or the pointer's new shape.
     let clip_task = async {
         loop {
-            let mut s = conn.accept_uni().await?;
+            let s = conn.accept_uni().await?;
             tokio::spawn(async move {
-                let Ok(d) = s.read_to_end(33 << 20).await else { return };
+                let d = match take_stream(s).await {
+                    Ok(Some(d)) => d,
+                    Ok(None) => return,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        return;
+                    }
+                };
                 if d.first() == Some(&4) && d.len() > 1 {
                     unsafe { rd_client_update(d[1..].as_ptr(), d.len() - 1) };
                 } else if d.first() == Some(&3) && d.len() > 17 {
@@ -265,9 +293,22 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         Ok::<_, anyhow::Error>(())
     };
 
+    let drop_task = async {
+        while let Some(zip) = dropped.recv().await {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                if let Err(e) = send_files(&conn, &zip, FILES_DROPPED).await {
+                    eprintln!("Файлы: {e:#}");
+                }
+            });
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+
     tokio::select! {
         r = input_task => r,
         r = audio_task => r,
+        r = drop_task => r,
         r = video_task => r,
         r = clip_task => r,
         r = resize_task => r,

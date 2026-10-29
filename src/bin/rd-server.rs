@@ -263,6 +263,7 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     println!("Экран {w}×{h}, {fps} к/с");
 
     let mut video = conn.open_uni().await?;
+    video.set_priority(10)?;
     let video_task = async {
         while let Some(m) = rx.recv().await {
             video.write_all(&m).await?;
