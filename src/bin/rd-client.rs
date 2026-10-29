@@ -22,6 +22,9 @@ extern "C" {
     fn rd_client_build() -> u32;
     fn rd_client_progress(msg: *const c_char);
     fn rd_client_on_drop(cb: extern "C" fn(*const c_char));
+    fn rd_client_on_paste(cb: extern "C" fn());
+    fn rd_client_files_ready();
+    fn rd_client_remote_files(copied: i32);
     fn rd_client_audio(d: *const u8, len: usize);
     fn rd_client_update(zip: *const u8, len: usize);
     fn rd_client_cursor(png: *const u8, len: usize, hx: f32, hy: f32, w: f32, h: f32);
@@ -35,6 +38,14 @@ extern "C" {
 
 static INPUT: OnceLock<mpsc::UnboundedSender<[u8; EVENT_SIZE]>> = OnceLock::new();
 static DROPPED: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
+/// An empty path: the files copied on this Mac, asked for by a ⌘V in the window.
+const PASTE: &str = "";
+
+extern "C" fn on_paste() {
+    if let Some(tx) = DROPPED.get() {
+        let _ = tx.send(PASTE.into());
+    }
+}
 
 extern "C" fn on_drop(zip: *const c_char) {
     let path = unsafe { CStr::from_ptr(zip) }.to_string_lossy().into_owned();
@@ -93,6 +104,7 @@ fn main() -> Result<()> {
     unsafe {
         rd_client_init(on_input);
         rd_client_on_drop(on_drop);
+        rd_client_on_paste(on_paste);
     }
     on_progress(show_progress);
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -245,8 +257,9 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     let clip_task = async {
         loop {
             let s = conn.accept_uni().await?;
+            let conn = conn.clone();
             tokio::spawn(async move {
-                let d = match take_stream(s).await {
+                let d = match take_stream(s, &conn).await {
                     Ok(Some(d)) => d,
                     Ok(None) => return,
                     Err(e) => {
@@ -254,12 +267,17 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
                         return;
                     }
                 };
-                if d.first() == Some(&4) && d.len() > 1 {
+                if d.first() == Some(&6) {
+                    unsafe { rd_client_files_ready() };
+                } else if d.first() == Some(&7) {
+                    unsafe { rd_client_remote_files(1) };
+                } else if d.first() == Some(&4) && d.len() > 1 {
                     unsafe { rd_client_update(d[1..].as_ptr(), d.len() - 1) };
                 } else if d.first() == Some(&3) && d.len() > 17 {
                     let f = |i: usize| f32::from_le_bytes(d[i..i + 4].try_into().unwrap());
                     unsafe { rd_client_cursor(d[17..].as_ptr(), d.len() - 17, f(1), f(5), f(9), f(13)) };
                 } else {
+                    unsafe { rd_client_remote_files(0) };
                     clip_set(&d).await;
                 }
             });
@@ -297,7 +315,8 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         while let Some(zip) = dropped.recv().await {
             let conn = conn.clone();
             tokio::spawn(async move {
-                if let Err(e) = send_files(&conn, &zip, FILES_DROPPED).await {
+                let sent = if zip == PASTE { send_copied_files(&conn).await } else { send_files(&conn, &zip, FILES_DROPPED).await };
+                if let Err(e) = sent {
                     eprintln!("Файлы: {e:#}");
                 }
             });

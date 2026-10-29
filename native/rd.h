@@ -13,6 +13,7 @@ enum {
     RD_EV_RELEASE_ALL = 5,
     RD_EV_KEYFRAME = 6,   // the client lost the picture
     RD_EV_AUDIO = 7,      // down: 1 to send the remote Mac's sound, 0 not to
+    RD_EV_FETCH_FILES = 8,   // the client is about to paste the files copied on the server
 };
 
 #pragma pack(push, 1)

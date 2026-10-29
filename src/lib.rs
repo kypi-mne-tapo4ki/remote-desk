@@ -12,6 +12,8 @@
 //! - The pointer's shape, server to client, the same way: `u8 3, f32 hot x, hot y, width, height`
 //!   (points), PNG.
 //! - Files, both ways: `u8 5, u8 why (1 copied, 2 dropped), u64 size`, the files zipped by ditto.
+//!   Copied ones only go when the other side pastes: `u8 7` says files were copied, the receiver
+//!   of copied files answers `u8 6` once they are on its clipboard.
 
 use std::{sync::Arc, time::Duration};
 
@@ -20,6 +22,7 @@ pub const EVENT_SIZE: usize = 32;
 pub const EV_RELEASE_ALL: u8 = 5;
 pub const EV_KEYFRAME: u8 = 6;
 pub const EV_AUDIO: u8 = 7;
+pub const EV_FETCH_FILES: u8 = 8;
 /// Sound travels as QUIC datagrams, `u32 sequence` and 5 ms of 48 kHz 16-bit stereo: a lost one
 /// is a 5 ms gap, never a delay for the ones after it.
 pub const AUDIO_FRAMES: usize = 240;
@@ -77,6 +80,25 @@ extern "C" {
     pub fn rd_clip_free(data: *mut u8);
     fn rd_clip_set(data: *const u8, len: usize, kind: i32);
     fn rd_files_received(zip: *const std::ffi::c_char, why: i32);
+    fn rd_clip_take_files() -> *mut std::ffi::c_char;
+}
+
+/// Zips the files copied on this Mac for the other one, which is pasting them.
+pub async fn send_copied_files(conn: &quinn::Connection) -> anyhow::Result<()> {
+    let zip = tokio::task::spawn_blocking(|| {
+        let p = unsafe { rd_clip_take_files() };
+        if p.is_null() {
+            return None;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        unsafe { rd_clip_free(p as *mut u8) };
+        Some(s)
+    })
+    .await?;
+    match zip {
+        Some(z) => send_files(conn, &z, FILES_COPIED).await,
+        None => Ok(()),
+    }
 }
 
 pub const FILES_COPIED: u8 = 1;
@@ -133,7 +155,7 @@ pub async fn send_files(conn: &quinn::Connection, zip: &str, why: u8) -> anyhow:
     r
 }
 
-async fn recv_files(mut s: quinn::RecvStream) -> anyhow::Result<()> {
+async fn recv_files(mut s: quinn::RecvStream, conn: &quinn::Connection) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut h = [0u8; 9];
     s.read_exact(&mut h).await?;
@@ -155,6 +177,12 @@ async fn recv_files(mut s: quinn::RecvStream) -> anyhow::Result<()> {
         f.flush().await?;
         let c = std::ffi::CString::new(path.to_string_lossy().as_bytes())?;
         tokio::task::spawn_blocking(move || unsafe { rd_files_received(c.as_ptr(), why as i32) }).await?;
+        if why == FILES_COPIED {
+            // On the clipboard now: the paste waiting on the other side can go ahead.
+            let mut s = conn.open_uni().await?;
+            s.write_all(&[6]).await?;
+            s.finish()?;
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -165,11 +193,11 @@ async fn recv_files(mut s: quinn::RecvStream) -> anyhow::Result<()> {
 
 /// A stream the other Mac opened: files are taken care of here; anything else comes back whole
 /// (`u8 kind, data`) for the caller.
-pub async fn take_stream(mut s: quinn::RecvStream) -> anyhow::Result<Option<Vec<u8>>> {
+pub async fn take_stream(mut s: quinn::RecvStream, conn: &quinn::Connection) -> anyhow::Result<Option<Vec<u8>>> {
     let mut kind = [0u8; 1];
     s.read_exact(&mut kind).await?;
     if kind[0] == 5 {
-        recv_files(s).await?;
+        recv_files(s, conn).await?;
         return Ok(None);
     }
     let mut d = kind.to_vec();
@@ -194,14 +222,11 @@ pub async fn clip_out(conn: &quinn::Connection) -> anyhow::Result<()> {
             Some((kind as u8, data))
         })
         .await?;
-        if let Some((5, path)) = &copied {
-            // Files copied in the Finder: zipped already, sent on the side.
-            let (conn, path) = (conn.clone(), String::from_utf8_lossy(path).into_owned());
-            tokio::spawn(async move {
-                if let Err(e) = send_files(&conn, &path, FILES_COPIED).await {
-                    eprintln!("Файлы: {e:#}");
-                }
-            });
+        if let Some((5, _)) = &copied {
+            // Files copied in the Finder: only the news goes now, the files when pasted.
+            let mut s = conn.open_uni().await?;
+            s.write_all(&[7]).await?;
+            s.finish()?;
         } else if let Some((kind, data)) = copied {
             let mut s = conn.open_uni().await?;
             s.write_all(&[kind]).await?;
@@ -212,8 +237,8 @@ pub async fn clip_out(conn: &quinn::Connection) -> anyhow::Result<()> {
 }
 
 /// Puts what the other Mac copied on this one's clipboard (or its files in Downloads).
-pub async fn clip_in(s: quinn::RecvStream) -> anyhow::Result<()> {
-    if let Some(d) = take_stream(s).await? {
+pub async fn clip_in(s: quinn::RecvStream, conn: &quinn::Connection) -> anyhow::Result<()> {
+    if let Some(d) = take_stream(s, conn).await? {
         clip_set(&d).await;
     }
     Ok(())

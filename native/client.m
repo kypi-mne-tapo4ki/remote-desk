@@ -19,6 +19,12 @@ static BOOL g_capture = YES;                // keys, ⌘Tab included, go to the 
 static int64_t g_swallow = -1;              // the key of a ⌃⌥⌘ shortcut of ours: its release stays here too
 static NSString *g_progress = @"";          // a file transfer, in the title
 static BOOL g_offline = YES;                // the note over the picture is about the connection
+static BOOL g_paste_waits;                  // ⌘V held back until our copied files are over there
+static BOOL g_remote_files;                 // files copied on the remote Mac, not fetched yet
+static void (*g_paste)(void);               // asks the Rust side to send the files copied here
+extern int32_t rd_clip_has_files(void);
+static void hint(NSString *s);
+static void set_note(NSString *text);
 static volatile int g_want_key;
 static NSString *g_status = @"Подключение…";
 static VTDecompressionSessionRef g_dec;     // network thread
@@ -99,6 +105,16 @@ static BOOL forward_key(CGEventType type, int64_t code, CGEventFlags fl, BOOL re
         return YES;
     }
     if (!g_capture) return NO;
+
+    // ⌘V with files copied here: send them first, then press ⌘V over there (rd_client_files_ready).
+    if (type == kCGEventKeyDown && code == 9 && (fl & kCGEventFlagMaskCommand) && !repeat &&
+        !g_paste_waits && g_paste && rd_clip_has_files()) {
+        g_paste_waits = YES;
+        g_swallow = 9;
+        set_note(@"Передаю скопированные файлы…\nВставлю, как только они дойдут.");
+        g_paste();
+        return YES;
+    }
 
     rd_event ev = {0};
     ev.type = RD_EV_KEY;
@@ -210,6 +226,39 @@ extern NSString *rd_zip_files(NSArray<NSURL *> *urls);
 
 void rd_client_on_drop(void (*cb)(const char *zip)) {
     g_drop = cb;
+}
+
+void rd_client_on_paste(void (*cb)(void)) {
+    g_paste = cb;
+}
+
+// The files are on the remote Mac's clipboard: the ⌘V held back goes now.
+void rd_client_files_ready(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_paste_waits) return;
+        g_paste_waits = NO;
+        if (!g_offline) set_note(nil);
+        rd_event ev = {0};
+        ev.type = RD_EV_KEY;
+        ev.keycode = 9;
+        ev.flags = kCGEventFlagMaskCommand;
+        ev.down = 1;
+        send_ev(&ev);
+        ev.down = 0;
+        send_ev(&ev);
+    });
+}
+
+// Files were copied on the remote Mac; they come over when the person leaves this window to
+// paste them here. Anything else copied there since means there's nothing to fetch.
+void rd_client_remote_files(int32_t copied) {
+    dispatch_async(dispatch_get_main_queue(), ^{ g_remote_files = copied != 0; });
+}
+
+static void fetch_remote_files(void) {
+    if (!g_remote_files) return;
+    g_remote_files = NO;
+    send_type(RD_EV_FETCH_FILES);
 }
 
 static void send_sound_state(void);
@@ -337,7 +386,7 @@ static void held(rd_event *ev) {
 
 @implementation RDApp
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
-- (void)applicationDidResignActive:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); update_hotkeys(); }
+- (void)applicationDidResignActive:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); update_hotkeys(); fetch_remote_files(); }
 - (void)applicationDidBecomeActive:(NSNotification *)n { update_hotkeys(); }
 - (void)applicationWillTerminate:(NSNotification *)n { g_capture = NO; update_hotkeys(); }
 - (void)windowDidResignKey:(NSNotification *)n { send_type(RD_EV_RELEASE_ALL); update_hotkeys(); }

@@ -5,8 +5,8 @@
 enum { CLIP_TEXT = 1, CLIP_PNG = 2, CLIP_FILES = 5 };
 enum { FILES_COPIED = 1, FILES_DROPPED = 2 };
 
-// Bigger copies would cross the network at every ⌘C in the Finder; dragging has no limit.
-static const unsigned long long COPY_LIMIT = 500ull << 20;
+// Files copied here and not sent yet: they go only when the other Mac pastes.
+static NSArray<NSURL *> *g_pending;
 
 static NSInteger g_seen = -1;   // the change count already sent or written by us
 
@@ -21,24 +21,6 @@ static int run(NSString *tool, NSArray *args) {
     if (![t launchAndReturnError:nil]) return -1;
     [t waitUntilExit];
     return t.terminationStatus;
-}
-
-static unsigned long long size_of(NSURL *u) {
-    NSNumber *isDir = nil;
-    [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-    if (!isDir.boolValue) {
-        NSNumber *n = nil;
-        [u getResourceValue:&n forKey:NSURLTotalFileAllocatedSizeKey error:nil];
-        return n.unsignedLongLongValue;
-    }
-    unsigned long long total = 0;
-    for (NSURL *f in [NSFileManager.defaultManager enumeratorAtURL:u includingPropertiesForKeys:@[NSURLTotalFileAllocatedSizeKey]
-                                                           options:0 errorHandler:nil]) {
-        NSNumber *n = nil;
-        [f getResourceValue:&n forKey:NSURLTotalFileAllocatedSizeKey error:nil];
-        total += n.unsignedLongLongValue;
-    }
-    return total;
 }
 
 // Zips the items (files and folders) into one archive in the temporary folder: its path, or nil.
@@ -84,11 +66,28 @@ void rd_files_received(const char *zipPath, int32_t why) {
     });
 }
 
-// 1 with a malloc'd copy (freed by rd_clip_free) when the clipboard changed since the last call.
+int32_t rd_clip_has_files(void) {
+    __block BOOL has = NO;
+    on_main(^{ has = g_pending.count > 0; });
+    return has;
+}
+
+// The files copied here, zipped, for the other Mac that pastes them (freed by rd_clip_free).
+char *rd_clip_take_files(void) {
+    __block NSArray<NSURL *> *files = nil;
+    on_main(^{
+        files = g_pending;
+        g_pending = nil;
+    });
+    NSString *zip = files.count ? rd_zip_files(files) : nil;
+    return zip ? strdup(zip.fileSystemRepresentation) : NULL;
+}
+
+// 1 with a malloc'd copy (freed by rd_clip_free) when the clipboard changed since the last call;
+// for files (kind 5) nothing is copied, they're only noted for rd_clip_take_files.
 // The first call only notes where it is: what was copied before connecting stays where it was.
 int32_t rd_clip_poll(uint8_t **data, size_t *len, int32_t *kind) {
     __block int32_t r = 0;
-    __block NSArray<NSURL *> *copiedFiles = nil;
     on_main(^{
         NSPasteboard *pb = NSPasteboard.generalPasteboard;
         NSInteger count = pb.changeCount;   // reading the count alone asks no permission
@@ -98,8 +97,12 @@ int32_t rd_clip_poll(uint8_t **data, size_t *len, int32_t *kind) {
         // Files copied in the Finder (they also come with their names as text and an icon).
         NSArray<NSURL *> *files = [pb readObjectsForClasses:@[NSURL.class]
                                                    options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        g_pending = files.count ? files : nil;
         if (files.count) {
-            copiedFiles = files;
+            *kind = CLIP_FILES;
+            *data = NULL;
+            *len = 0;
+            r = 1;
             return;
         }
         NSString *type = files.count ? nil : [pb availableTypeFromArray:@[NSPasteboardTypeString, NSPasteboardTypePNG, NSPasteboardTypeTIFF]];
@@ -120,23 +123,6 @@ int32_t rd_clip_poll(uint8_t **data, size_t *len, int32_t *kind) {
         memcpy(*data, d.bytes, d.length);
         r = 1;
     });
-    if (copiedFiles) {
-        // Off the main thread: sizes and the zip, then the zip's path is what goes back.
-        unsigned long long total = 0;
-        for (NSURL *u in copiedFiles) total += size_of(u);
-        if (total > COPY_LIMIT) {
-            NSLog(@"remote-desk: %llu MB copied, not sent (more than %llu MB: drag them instead)", total >> 20, COPY_LIMIT >> 20);
-            return 0;
-        }
-        NSString *zip = rd_zip_files(copiedFiles);
-        if (!zip) return 0;
-        *kind = CLIP_FILES;
-        const char *p = zip.fileSystemRepresentation;
-        *len = strlen(p);
-        *data = malloc(*len);
-        memcpy(*data, p, *len);
-        return 1;
-    }
     return r;
 }
 

@@ -278,6 +278,14 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
             match ev[0] {
                 EV_KEYFRAME => unsafe { rd_server_keyframe() },
                 EV_AUDIO => AUDIO_ON.store(ev[2] != 0, Relaxed),
+                EV_FETCH_FILES => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = send_copied_files(&conn).await {
+                            eprintln!("Файлы: {e:#}");
+                        }
+                    });
+                }
                 _ => unsafe { rd_server_inject(ev.as_ptr()) },
             }
         }
@@ -317,8 +325,9 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     let clip_task = async {
         loop {
             let s = conn.accept_uni().await?;
+            let conn = conn.clone();
             tokio::spawn(async move {
-                if let Err(e) = clip_in(s).await {
+                if let Err(e) = clip_in(s, &conn).await {
                     eprintln!("Буфер обмена: {e:#}");
                 }
             });
