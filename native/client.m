@@ -10,7 +10,6 @@ static NSWindow *g_window;
 static AVSampleBufferDisplayLayer *g_layer;
 static CMVideoFormatDescriptionRef g_fmt;   // only touched on the network thread
 static CGSize g_video = {1280, 800};
-static CFMachPortRef g_tap;
 static BOOL g_capture = YES;                // keys, ⌘Tab included, go to the remote Mac
 static BOOL g_swallow_r;                    // the R of ⌃⌥⌘R
 static volatile int g_want_key;
@@ -109,38 +108,18 @@ static BOOL forward_key(CGEventType type, int64_t code, CGEventFlags fl, BOOL re
     return YES;
 }
 
-static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *ref) {
-    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (g_tap) CGEventTapEnable(g_tap, true);
-        return e;
-    }
-    if (!ours()) return e;
-    int64_t code = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
-    BOOL repeat = CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat) != 0;
-    return forward_key(type, code, CGEventGetFlags(e), repeat) ? NULL : e;
-}
-
-static void make_tap(void) {
-    if (g_tap) return;
-    if (!AXIsProcessTrusted()) {
-        // Ask once, then wait for the person to allow it in System Settings.
-        static BOOL asked;
-        if (!asked) {
-            asked = YES;
-            NSDictionary *o = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-            AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)o);
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ make_tap(); });
-        return;
-    }
-    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
-                       CGEventMaskBit(kCGEventFlagsChanged);
-    g_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tap_cb, NULL);
-    if (!g_tap) return;
-    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, g_tap, 0);
-    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-    CFRelease(src);
-    CGEventTapEnable(g_tap, true);
+// Every key reaches this app while the system shortcuts are off (update_hotkeys), so a local
+// monitor sees them all, ⌘Tab and ⌃Space included, before menus do. No permission needed.
+static void watch_keys(void) {
+    NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
+        if (e.window != g_window || !ours()) return e;
+        CGEventType t = e.type == NSEventTypeKeyDown ? kCGEventKeyDown
+                      : e.type == NSEventTypeKeyUp ? kCGEventKeyUp : kCGEventFlagsChanged;
+        BOOL repeat = e.type == NSEventTypeKeyDown && e.isARepeat;
+        CGEventFlags fl = e.CGEvent ? CGEventGetFlags(e.CGEvent) : (CGEventFlags)e.modifierFlags;
+        return forward_key(t, e.keyCode, fl, repeat) ? nil : e;
+    }];
 }
 
 // ---- The view ----
@@ -242,20 +221,7 @@ static void held(rd_event *ev) {
     send_ev(&ev);
 }
 
-// Without the tap (no Accessibility permission yet), keys come here; system shortcuts stay local.
-- (void)keyDown:(NSEvent *)e {
-    if (!g_tap) forward_key(kCGEventKeyDown, e.keyCode, (CGEventFlags)e.modifierFlags, e.isARepeat);
-}
-- (void)keyUp:(NSEvent *)e {
-    if (!g_tap) forward_key(kCGEventKeyUp, e.keyCode, (CGEventFlags)e.modifierFlags, NO);
-}
-- (void)flagsChanged:(NSEvent *)e {
-    if (!g_tap) forward_key(kCGEventFlagsChanged, e.keyCode, (CGEventFlags)e.modifierFlags, NO);
-}
-- (BOOL)performKeyEquivalent:(NSEvent *)e {
-    // While keys go to the remote Mac, ⌘-shortcuts are not this app's menu commands.
-    return g_capture && !g_tap;
-}
+- (void)keyDown:(NSEvent *)e {}   // keys go through watch_keys; no beep
 @end
 
 // ---- App ----
@@ -430,6 +396,7 @@ void rd_client_run(void) {
     update_title();
     [g_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
-    make_tap();
+    watch_keys();
+    update_hotkeys();
     [NSApp run];
 }
