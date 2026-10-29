@@ -213,7 +213,16 @@ static CGEventSourceRef g_src;
 static uint32_t g_buttons;        // bit per held button
 static uint8_t g_keys[128];       // held keys, released when the client goes away
 static CGPoint g_pos;
+static uint64_t g_flags;          // modifiers the client last said were held
 static double g_accX, g_accY;     // scroll remainders
+
+static const struct { uint16_t code; uint64_t mask; } MODS[] = {
+    {55, kCGEventFlagMaskCommand}, {54, kCGEventFlagMaskCommand},
+    {56, kCGEventFlagMaskShift}, {60, kCGEventFlagMaskShift},
+    {58, kCGEventFlagMaskAlternate}, {61, kCGEventFlagMaskAlternate},
+    {59, kCGEventFlagMaskControl}, {62, kCGEventFlagMaskControl},
+    {63, kCGEventFlagMaskSecondaryFn},
+};
 
 static CGPoint to_point(float x, float y) {
     x = x < 0 ? 0 : x > 0.9999f ? 0.9999f : x;
@@ -235,6 +244,7 @@ static void mouse_button(int button, int down, int clicks) {
     else { t = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp; b = (CGMouseButton)button; }
     if (down) g_buttons |= 1u << button; else g_buttons &= ~(1u << button);
     CGEventRef e = CGEventCreateMouseEvent(g_src, t, g_pos, b);
+    CGEventSetFlags(e, (CGEventFlags)g_flags);
     CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks > 0 ? clicks : 1);
     if (button >= 2) CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, button);
     post(e);
@@ -248,22 +258,40 @@ static void key(int code, int down, uint64_t flags, int repeat) {
     if (code < 128) g_keys[code] = down;
 }
 
+// A release lost on the way (⌘Tab moving focus, a dropped window) would leave a modifier or a
+// button held here: clicks would select instead of click. The client says what is really held.
+static void let_go(uint64_t flags, int skipKey, int32_t buttons, int skipButton) {
+    for (size_t i = 0; i < sizeof MODS / sizeof MODS[0]; i++) {
+        uint16_t c = MODS[i].code;
+        if (c != skipKey && g_keys[c] && !(flags & MODS[i].mask)) key(c, 0, flags, 0);
+    }
+    if (buttons < 0) return;
+    for (int b = 0; b < 32; b++)
+        if (b != skipButton && (g_buttons & (1u << b)) && !(buttons & (1 << b))) mouse_button(b, 0, 1);
+}
+
 void rd_server_inject(const uint8_t *raw) {
     rd_event ev;
     memcpy(&ev, raw, sizeof ev);
     if (!g_src) g_src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     switch (ev.type) {
     case RD_EV_MOVE: {
+        g_flags = ev.flags;
+        let_go(ev.flags, -1, ev.keycode, -1);
         g_pos = to_point(ev.x, ev.y);
         CGEventType t = kCGEventMouseMoved;
         CGMouseButton b = kCGMouseButtonLeft;
         if (g_buttons & 1) t = kCGEventLeftMouseDragged;
         else if (g_buttons & 2) { t = kCGEventRightMouseDragged; b = kCGMouseButtonRight; }
         else if (g_buttons) { t = kCGEventOtherMouseDragged; b = kCGMouseButtonCenter; }
-        post(CGEventCreateMouseEvent(g_src, t, g_pos, b));
+        CGEventRef e = CGEventCreateMouseEvent(g_src, t, g_pos, b);
+        CGEventSetFlags(e, (CGEventFlags)g_flags);
+        post(e);
         break;
     }
     case RD_EV_BUTTON:
+        g_flags = ev.flags;
+        let_go(ev.flags, -1, ev.keycode, ev.button);
         g_pos = to_point(ev.x, ev.y);
         if (ev.button < 32) mouse_button(ev.button, ev.down, ev.clicks);
         break;
@@ -284,6 +312,8 @@ void rd_server_inject(const uint8_t *raw) {
         break;
     }
     case RD_EV_KEY:
+        g_flags = ev.flags;
+        let_go(ev.flags, ev.keycode, -1, -1);
         key(ev.keycode, ev.down, ev.flags, ev.clicks);
         break;
     case RD_EV_RELEASE_ALL:

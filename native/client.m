@@ -178,10 +178,16 @@ static uint8_t cg_momentum(NSEventPhase p) {
     return NSMakePoint((p.x - x0) / w, 1 - (p.y - y0) / h);
 }
 
+static void held(rd_event *ev) {
+    ev->keycode = (uint16_t)[NSEvent pressedMouseButtons];
+    ev->flags = (uint64_t)[NSEvent modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+}
+
 - (void)move:(NSEvent *)e {
     NSPoint p = [self norm:e];
     rd_event ev = {0};
     ev.type = RD_EV_MOVE;
+    held(&ev);
     ev.x = p.x;
     ev.y = p.y;
     send_ev(&ev);
@@ -191,6 +197,7 @@ static uint8_t cg_momentum(NSEventPhase p) {
     NSPoint p = [self norm:e];
     rd_event ev = {0};
     ev.type = RD_EV_BUTTON;
+    held(&ev);
     ev.x = p.x;
     ev.y = p.y;
     ev.button = (uint8_t)MIN(e.buttonNumber, 31);

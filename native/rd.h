@@ -6,6 +6,8 @@
 enum {
     RD_EV_MOVE = 1,       // x, y: 0..1 within the remote screen
     RD_EV_BUTTON = 2,     // x, y, button (0 left, 1 right, 2+ other), down, clicks
+                          // Both also carry keycode: the buttons held, flags: the modifiers held,
+                          // so the server can let go of anything it missed the release of.
     RD_EV_SCROLL = 3,     // x, y: deltas; precise: pixels, else lines; phase, momentum: CG values
     RD_EV_KEY = 4,        // keycode, down, flags (CGEventFlags), clicks: 1 for autorepeat
     RD_EV_RELEASE_ALL = 5,
