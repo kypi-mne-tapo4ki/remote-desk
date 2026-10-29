@@ -23,6 +23,7 @@ extern "C" {
     fn rd_server_stop();
     fn rd_server_keyframe();
     fn rd_server_changed() -> i32;
+    fn rd_server_cursor(png: *mut *mut u8, len: *mut usize, hx: *mut f32, hy: *mut f32, w: *mut f32, h: *mut f32) -> i32;
     fn rd_server_set_bitrate(bps: u32);
     fn rd_server_inject(ev: *const u8);
 }
@@ -282,8 +283,40 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
         Ok::<_, anyhow::Error>(())
     };
 
+    // The pointer is drawn on the client; its shape comes from here.
+    let cursor_task = async {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            let shape = tokio::task::spawn_blocking(|| {
+                let (mut p, mut n) = (std::ptr::null_mut(), 0usize);
+                let mut v = [0f32; 4];
+                let [hx, hy, w, h] = &mut v;
+                if unsafe { rd_server_cursor(&mut p, &mut n, hx, hy, w, h) } == 0 {
+                    return None;
+                }
+                let mut m = vec![3u8];
+                for f in v {
+                    m.extend_from_slice(&f.to_le_bytes());
+                }
+                m.extend_from_slice(slice(p, n));
+                unsafe { rd_clip_free(p) };
+                Some(m)
+            })
+            .await?;
+            if let Some(m) = shape {
+                let mut s = conn.open_uni().await?;
+                s.write_all(&m).await?;
+                s.finish()?;
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
+
     tokio::select! {
         r = video_task => r,
+        r = cursor_task => r,
         r = input_task => r,
         r = clip_task => r,
         r = clip_out(&conn) => r,

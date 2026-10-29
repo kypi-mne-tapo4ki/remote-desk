@@ -469,3 +469,39 @@ void rd_server_main_loop(void) {
     NSApplicationLoad();
     CFRunLoopRun();
 }
+
+// ---- The pointer's shape, for the client to show: resize arrows, the screenshot crosshair ----
+
+// 1 with a PNG (freed by rd_clip_free) when the system cursor changed since the last call.
+int32_t rd_server_cursor(uint8_t **png, size_t *len, float *hx, float *hy, float *w, float *h) {
+    __block int32_t r = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        static uint64_t last;
+        NSCursor *c = [NSCursor currentSystemCursor];
+        NSImage *img = c.image;
+        if (!img) return;
+        CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!cg) return;
+        // A cheap fingerprint: the pixels and the hot spot.
+        CFDataRef px = CGDataProviderCopyData(CGImageGetDataProvider(cg));
+        uint64_t hash = 1469598103934665603ull;
+        const uint8_t *p = CFDataGetBytePtr(px);
+        for (CFIndex i = 0, n = CFDataGetLength(px); i < n; i++) hash = (hash ^ p[i]) * 1099511628211ull;
+        CFRelease(px);
+        hash ^= (uint64_t)(c.hotSpot.x * 1000) << 32 ^ (uint64_t)(c.hotSpot.y * 1000);
+        if (hash == last) return;
+        last = hash;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+        NSData *d = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!d.length) return;
+        *len = d.length;
+        *png = malloc(d.length);
+        memcpy(*png, d.bytes, d.length);
+        *hx = c.hotSpot.x;
+        *hy = c.hotSpot.y;
+        *w = img.size.width;
+        *h = img.size.height;
+        r = 1;
+    });
+    return r;
+}

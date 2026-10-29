@@ -8,6 +8,8 @@
 //! - The server opens a unidirectional stream of frames: `u8 1, u32 len, payload`, where payload is
 //!   `u8 key, u16 sps_len, sps, u16 pps_len, pps, AVCC data`.
 //! - Clipboard, both ways: one more unidirectional stream per copy, `u8 kind (1 text, 2 PNG), data`.
+//! - The pointer's shape, server to client, the same way: `u8 3, f32 hot x, hot y, width, height`
+//!   (points), PNG.
 
 use std::{sync::Arc, time::Duration};
 
@@ -66,7 +68,7 @@ fn take16(p: &[u8]) -> Option<(&[u8], &[u8])> {
 
 extern "C" {
     fn rd_clip_poll(data: *mut *mut u8, len: *mut usize, kind: *mut i32) -> i32;
-    fn rd_clip_free(data: *mut u8);
+    pub fn rd_clip_free(data: *mut u8);
     fn rd_clip_set(data: *const u8, len: usize, kind: i32);
 }
 
@@ -99,10 +101,16 @@ pub async fn clip_out(conn: &quinn::Connection) -> anyhow::Result<()> {
 /// Puts what the other Mac copied on this one's clipboard.
 pub async fn clip_in(mut s: quinn::RecvStream) -> anyhow::Result<()> {
     let d = s.read_to_end(CLIP_MAX + 1).await?;
-    if d.len() > 1 {
-        tokio::task::spawn_blocking(move || unsafe { rd_clip_set(d[1..].as_ptr(), d.len() - 1, d[0] as i32) }).await?;
-    }
+    clip_set(&d).await;
     Ok(())
+}
+
+/// The same, for a copy already read: `u8 kind, data`.
+pub async fn clip_set(d: &[u8]) {
+    if d.len() > 1 && (d[0] == 1 || d[0] == 2) {
+        let d = d.to_vec();
+        let _ = tokio::task::spawn_blocking(move || unsafe { rd_clip_set(d[1..].as_ptr(), d.len() - 1, d[0] as i32) }).await;
+    }
 }
 
 pub fn slice<'a>(p: *const u8, n: usize) -> &'a [u8] {

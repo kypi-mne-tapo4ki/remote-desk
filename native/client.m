@@ -19,6 +19,7 @@ static volatile int g_want_key;
 static NSString *g_status = @"Подключение…";
 static VTDecompressionSessionRef g_dec;     // network thread
 static NSString *g_decoder = @"";
+static NSCursor *g_cursor;                  // the remote Mac's pointer shape
 static CALayer *g_dim;                      // over the picture while there is no connection
 static CATextLayer *g_note;
 
@@ -241,6 +242,10 @@ static void held(rd_event *ev) {
     send_ev(&ev);
 }
 
+- (void)resetCursorRects {
+    if (g_cursor) [self addCursorRect:self.bounds cursor:g_cursor];
+}
+
 - (void)mouseMoved:(NSEvent *)e { [self move:e]; }
 - (void)mouseDragged:(NSEvent *)e { [self move:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self move:e]; }
@@ -427,6 +432,21 @@ int32_t rd_client_wants_reconnect(void) {
     int r = g_reconnect;
     g_reconnect = 0;
     return r;
+}
+
+// The remote Mac's pointer changed shape (resize arrows, the screenshot crosshair, a text beam).
+void rd_client_cursor(const uint8_t *png, size_t len, float hx, float hy, float w, float h) {
+    NSData *d = [NSData dataWithBytes:png length:len];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSImage *img = [[NSImage alloc] initWithData:d];
+        if (!img || w < 1 || h < 1) return;
+        img.size = NSMakeSize(w, h);
+        g_cursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hx, hy)];
+        NSView *v = g_window.contentView;
+        [g_window invalidateCursorRectsForView:v];
+        NSPoint p = [v convertPoint:g_window.mouseLocationOutsideOfEventStream fromView:nil];
+        if (g_window.isKeyWindow && NSPointInRect(p, v.bounds)) [g_cursor set];
+    });
 }
 
 void rd_client_status(const char *msg) {

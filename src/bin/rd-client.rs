@@ -19,6 +19,7 @@ extern "C" {
     fn rd_client_offline(msg: *const c_char);
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
+    fn rd_client_cursor(png: *const u8, len: usize, hx: f32, hy: f32, w: f32, h: f32);
     fn rd_client_max_pixels() -> u32;
     fn rd_client_screen_points(w: *mut u32, h: *mut u32);
     fn rd_client_wants_reconnect() -> i32;
@@ -215,12 +216,19 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
         Ok::<_, anyhow::Error>(())
     };
 
-    // The first stream the server opens is the video; every later one is a copy from its clipboard.
+    // The first stream the server opens is the video; every later one is a copy from its
+    // clipboard or the pointer's new shape.
     let clip_task = async {
         loop {
-            let s = conn.accept_uni().await?;
+            let mut s = conn.accept_uni().await?;
             tokio::spawn(async move {
-                let _ = clip_in(s).await;
+                let Ok(d) = s.read_to_end(33 << 20).await else { return };
+                if d.first() == Some(&3) && d.len() > 17 {
+                    let f = |i: usize| f32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+                    unsafe { rd_client_cursor(d[17..].as_ptr(), d.len() - 17, f(1), f(5), f(9), f(13)) };
+                } else {
+                    clip_set(&d).await;
+                }
             });
         }
         #[allow(unreachable_code)]
