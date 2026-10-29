@@ -5,6 +5,7 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-Wno-unguarded-availability-new")
             .flag("-Wno-deprecated-declarations")
+            .flag("-Wno-unused-parameter")
             .compile(lib);
         println!("cargo:rerun-if-changed={file}");
     }

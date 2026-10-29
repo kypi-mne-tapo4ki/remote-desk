@@ -2,6 +2,7 @@
 #import <Cocoa/Cocoa.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include "rd.h"
 
@@ -14,6 +15,8 @@ static BOOL g_capture = YES;                // keys, ⌘Tab included, go to the 
 static BOOL g_swallow_r;                    // the R of ⌃⌥⌘R
 static volatile int g_want_key;
 static NSString *g_status = @"Подключение…";
+static VTDecompressionSessionRef g_dec;     // network thread
+static NSString *g_decoder = @"";
 
 static void send_ev(rd_event *ev) {
     if (g_send) g_send((const uint8_t *)ev);
@@ -27,7 +30,7 @@ static void send_type(uint8_t type) {
 
 static void update_title(void) {
     NSString *keys = g_capture ? @"клавиатура у удалённого Mac" : @"клавиатура у этого Mac";
-    g_window.title = [NSString stringWithFormat:@"Remote Desk: %@ · %@ (⌃⌥⌘R)", g_status, keys];
+    g_window.title = [NSString stringWithFormat:@"Remote Desk: %@%@ · %@ (⌃⌥⌘R)", g_status, g_decoder, keys];
 }
 
 // Private, but what remote desktop apps use: without it this Mac acts on ⌘Tab, ⌃Space and other
@@ -333,6 +336,66 @@ void rd_client_set_size(uint32_t w, uint32_t h) {
     });
 }
 
+// ---- Decoding: VideoToolbox, on the GPU when it takes the stream ----
+
+static void show(CVImageBufferRef img) {
+    CMVideoFormatDescriptionRef fd = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, img, &fd) != noErr) return;
+    CMSampleTimingInfo t = {kCMTimeInvalid, kCMTimeInvalid, kCMTimeInvalid};
+    CMSampleBufferRef sb = NULL;
+    OSStatus st = CMSampleBufferCreateReadyWithImageBuffer(NULL, img, fd, &t, &sb);
+    CFRelease(fd);
+    if (st != noErr) return;
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, true);
+    CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0),
+                         kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_layer.status == AVQueuedSampleBufferRenderingStatusFailed) [g_layer flush];
+        [g_layer enqueueSampleBuffer:sb];
+        CFRelease(sb);
+    });
+}
+
+static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlags flags,
+                    CVImageBufferRef img, CMTime pts, CMTime dur) {
+    if (status != noErr || !img) {
+        if (!g_want_key) { g_want_key = 1; send_type(RD_EV_KEYFRAME); }
+        return;
+    }
+    show(img);
+}
+
+static void set_decoder(NSString *s) {
+    dispatch_async(dispatch_get_main_queue(), ^{ g_decoder = s; update_title(); });
+}
+
+static BOOL make_decoder(CMVideoFormatDescriptionRef fmt) {
+    if (g_dec) {
+        if (VTDecompressionSessionCanAcceptFormatDescription(g_dec, fmt)) return YES;
+        VTDecompressionSessionInvalidate(g_dec);
+        CFRelease(g_dec);
+        g_dec = NULL;
+    }
+    NSDictionary *out = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    VTDecompressionOutputCallbackRecord cb = {decoded, NULL};
+    NSDictionary *hw = @{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
+    OSStatus st = VTDecompressionSessionCreate(NULL, fmt, (__bridge CFDictionaryRef)hw, (__bridge CFDictionaryRef)out, &cb, &g_dec);
+    if (st == noErr) {
+        set_decoder(@" · видеочип");
+    } else {
+        OSStatus hwErr = st;
+        NSLog(@"remote-desk: no hardware decoder for this stream (%d)", (int)hwErr);
+        st = VTDecompressionSessionCreate(NULL, fmt, NULL, (__bridge CFDictionaryRef)out, &cb, &g_dec);
+        if (st != noErr) return NO;
+        set_decoder([NSString stringWithFormat:@" · процессор (%d)", (int)hwErr]);
+    }
+    VTSessionSetProperty(g_dec, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    return YES;
+}
+
 // Called on the network thread for every frame (AVCC, 4-byte lengths).
 void rd_client_frame(const uint8_t *data, size_t len, int32_t key,
                      const uint8_t *sps, size_t spsLen, const uint8_t *pps, size_t ppsLen) {
@@ -343,10 +406,11 @@ void rd_client_frame(const uint8_t *data, size_t len, int32_t key,
         if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &f) == noErr) {
             if (g_fmt) CFRelease(g_fmt);
             g_fmt = f;
+            if (!make_decoder(g_fmt)) return;
         }
         g_want_key = 0;
     }
-    if (!g_fmt || !len) return;
+    if (!g_fmt || !g_dec || !len || (g_want_key && !key)) return;
 
     CMBlockBufferRef bb = NULL;
     if (CMBlockBufferCreateWithMemoryBlock(NULL, NULL, len, NULL, NULL, 0, len,
@@ -357,23 +421,9 @@ void rd_client_frame(const uint8_t *data, size_t len, int32_t key,
     OSStatus st = CMSampleBufferCreateReady(NULL, bb, g_fmt, 1, 0, NULL, 1, &sampleSize, &sb);
     CFRelease(bb);
     if (st != noErr) return;
-    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, true);
-    CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
-    CFDictionarySetValue(a, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
-
-    BOOL isKey = key != 0;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_layer.status == AVQueuedSampleBufferRenderingStatusFailed || g_layer.requiresFlushToResumeDecoding) {
-            [g_layer flush];
-            if (!isKey) {
-                if (!g_want_key) { g_want_key = 1; send_type(RD_EV_KEYFRAME); }
-                CFRelease(sb);
-                return;
-            }
-        }
-        [g_layer enqueueSampleBuffer:sb];
-        CFRelease(sb);
-    });
+    st = VTDecompressionSessionDecodeFrame(g_dec, sb, 0, NULL, NULL);
+    CFRelease(sb);
+    if (st != noErr && !g_want_key) { g_want_key = 1; send_type(RD_EV_KEYFRAME); }
 }
 
 void rd_client_run(void) {
