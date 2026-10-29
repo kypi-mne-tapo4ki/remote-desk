@@ -12,7 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/rd.h");
     for fw in [
         "Foundation", "AppKit", "CoreGraphics", "CoreMedia", "CoreVideo", "VideoToolbox",
-        "ScreenCaptureKit", "AVFoundation", "QuartzCore", "IOKit", "ApplicationServices",
+        "ScreenCaptureKit", "AVFoundation", "Security", "QuartzCore", "IOKit", "ApplicationServices",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }

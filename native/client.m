@@ -5,6 +5,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/ps/IOPowerSources.h>
+#import <Security/Security.h>
 #import <IOKit/ps/IOPSKeys.h>
 #include "rd.h"
 
@@ -432,6 +433,97 @@ int32_t rd_client_wants_reconnect(void) {
     int r = g_reconnect;
     g_reconnect = 0;
     return r;
+}
+
+// ---- Updates: the server hands over a newer build of this app ----
+
+uint32_t rd_client_build(void) {
+    NSBundle *b = NSBundle.mainBundle;
+    if (![b.bundlePath hasSuffix:@".app"]) return 0;   // run as a bare binary: nothing to replace
+    return (uint32_t)[b.infoDictionary[@"CFBundleVersion"] longLongValue];
+}
+
+// The app's own designated requirement: an update must be signed by the same certificate.
+static NSString *own_requirement(void) {
+    SecCodeRef me = NULL;
+    SecRequirementRef req = NULL;
+    CFStringRef s = NULL;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &me) != errSecSuccess) return nil;
+    OSStatus st = SecCodeCopyDesignatedRequirement((SecStaticCodeRef)me, kSecCSDefaultFlags, &req);
+    CFRelease(me);
+    if (st != errSecSuccess) return nil;
+    SecRequirementCopyString(req, kSecCSDefaultFlags, &s);
+    CFRelease(req);
+    return CFBridgingRelease(s);
+}
+
+static BOOL signed_like_us(NSString *path) {
+    NSString *r = own_requirement();
+    // Ad-hoc signed, the requirement is this very build: no update could meet it.
+    if (![r containsString:@"certificate"]) return NO;
+    SecRequirementRef req = NULL;
+    SecStaticCodeRef code = NULL;
+    if (SecRequirementCreateWithString((__bridge CFStringRef)r, kSecCSDefaultFlags, &req) != errSecSuccess) return NO;
+    OSStatus st = SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:path], kSecCSDefaultFlags, &code);
+    if (st == errSecSuccess) {
+        st = SecStaticCodeCheckValidity(code, kSecCSCheckAllArchitectures | kSecCSStrictValidate, req);
+        CFRelease(code);
+    }
+    CFRelease(req);
+    if (st != errSecSuccess) NSLog(@"remote-desk: update refused, signature check %d", (int)st);
+    return st == errSecSuccess;
+}
+
+static int run(NSString *tool, NSArray *args) {
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:tool];
+    t.arguments = args;
+    if (![t launchAndReturnError:nil]) return -1;
+    [t waitUntilExit];
+    return t.terminationStatus;
+}
+
+// Unpacks the zipped app, checks it is ours, puts it in this one's place and starts it.
+void rd_client_update(const uint8_t *zip, size_t len) {
+    NSData *d = [NSData dataWithBytes:zip length:len];
+    dispatch_async(dispatch_get_main_queue(), ^{ set_note(@"Обновляю Remote Desk…"); });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *app = NSBundle.mainBundle.bundlePath;
+        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"remote-desk-update-%d", getpid()]];
+        [fm removeItemAtPath:tmp error:nil];
+        [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *z = [tmp stringByAppendingPathComponent:@"RemoteDesk.zip"];
+        NSString *fresh = [tmp stringByAppendingPathComponent:@"RemoteDesk.app"];
+        NSString *old = [app stringByAppendingString:@".old"];
+        NSError *e = nil;
+        BOOL ok = [d writeToFile:z atomically:NO] && run(@"/usr/bin/ditto", @[@"-x", @"-k", z, tmp]) == 0 &&
+                  signed_like_us(fresh);
+        if (ok) {
+            [fm removeItemAtPath:old error:nil];
+            ok = [fm moveItemAtPath:app toPath:old error:&e];
+            if (ok && ![fm moveItemAtPath:fresh toPath:app error:&e]) {
+                [fm moveItemAtPath:old toPath:app error:nil];
+                ok = NO;
+            }
+            [fm removeItemAtPath:old error:nil];
+        }
+        [fm removeItemAtPath:tmp error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                NSLog(@"remote-desk: update failed %@", e);
+                set_note(nil);
+                return;
+            }
+            // Start the new one once this one is gone.
+            NSTask *t = [NSTask new];
+            t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+            t.arguments = @[@"-c", @"sleep 1; /usr/bin/open \"$0\"", app];
+            [t launchAndReturnError:nil];
+            [NSApp terminate:nil];
+        });
+    });
 }
 
 // The remote Mac's pointer changed shape (resize arrows, the screenshot crosshair, a text beam).

@@ -19,6 +19,8 @@ extern "C" {
     fn rd_client_offline(msg: *const c_char);
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
+    fn rd_client_build() -> u32;
+    fn rd_client_update(zip: *const u8, len: usize);
     fn rd_client_cursor(png: *const u8, len: usize, hx: f32, hy: f32, w: f32, h: f32);
     fn rd_client_max_pixels() -> u32;
     fn rd_client_screen_points(w: *mut u32, h: *mut u32);
@@ -154,7 +156,7 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     let mut hello = keys.auth.to_vec();
     let (mut pw, mut ph) = (0u32, 0u32);
     unsafe { rd_client_screen_points(&mut pw, &mut ph) };
-    for n in [unsafe { rd_client_screen_width() }, pw, ph, unsafe { rd_client_max_pixels() }] {
+    for n in [unsafe { rd_client_screen_width() }, pw, ph, unsafe { rd_client_max_pixels() }, unsafe { rd_client_build() }] {
         hello.extend_from_slice(&n.to_le_bytes());
     }
     send.write_all(&hello).await?;
@@ -223,7 +225,9 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
             let mut s = conn.accept_uni().await?;
             tokio::spawn(async move {
                 let Ok(d) = s.read_to_end(33 << 20).await else { return };
-                if d.first() == Some(&3) && d.len() > 17 {
+                if d.first() == Some(&4) && d.len() > 1 {
+                    unsafe { rd_client_update(d[1..].as_ptr(), d.len() - 1) };
+                } else if d.first() == Some(&3) && d.len() > 17 {
                     let f = |i: usize| f32::from_le_bytes(d[i..i + 4].try_into().unwrap());
                     unsafe { rd_client_cursor(d[17..].as_ptr(), d.len() - 17, f(1), f(5), f(9), f(13)) };
                 } else {

@@ -4,3 +4,4 @@ target/
 /tailscale-monterey/
 /for-macbook/
 /tools/*.pem
+/dist/

@@ -13,6 +13,7 @@ sign=-
 security find-identity -p codesigning 2>/dev/null | grep -q '"Remote Desk"' && sign="Remote Desk"
 
 app=RemoteDesk.app
+build=$(date +%s)   # the client's version: rd-server hands a newer one to older clients
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create target/aarch64-apple-darwin/release/rd-client target/x86_64-apple-darwin/release/rd-client \
@@ -39,6 +40,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleVersion</key><string>$build</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -52,4 +54,9 @@ if ! cmp -s "$new" rd-server; then
     rm -f rd-server && cp "$new" rd-server
     [ "$sign" = - ] && echo "rd-server changed: allow it Screen Recording and Accessibility again"
 fi
-echo "Built rd-server and $app"
+# What rd-server sends to clients older than this build (read at every connection).
+mkdir -p dist
+rm -f dist/RemoteDesk.zip
+ditto -c -k --keepParent "$app" dist/RemoteDesk.zip
+echo "$build" > dist/version
+echo "Built rd-server and $app ($build)"

@@ -177,6 +177,16 @@ impl Drop for Session {
     }
 }
 
+/// The client build.sh made last, if it's newer than `build` (0: a client run outside its app).
+fn newer_client(build: u32) -> Option<Vec<u8>> {
+    let dist = std::env::current_exe().ok()?.parent()?.join("dist");
+    let latest: u32 = std::fs::read_to_string(dist.join("version")).ok()?.trim().parse().ok()?;
+    if build == 0 || latest <= build {
+        return None;
+    }
+    std::fs::read(dist.join("RemoteDesk.zip")).ok()
+}
+
 async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
     let mut given = [0u8; 32];
@@ -196,10 +206,10 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     let mut bitrate = o.max_bitrate / 2;
     // The client says how wide a picture is worth sending (wider only costs it decoding), and its
     // screen's size in points, for the display made when this Mac has no monitor.
-    let mut sizes = [0u8; 16];
+    let mut sizes = [0u8; 20];
     recv.read_exact(&mut sizes).await?;
     let num = |i: usize| u32::from_le_bytes(sizes[i..i + 4].try_into().unwrap());
-    let (want, vw, vh, max_pixels) = (num(0), num(4), num(8), num(12));
+    let (want, vw, vh, max_pixels, build) = (num(0), num(4), num(8), num(12), num(16));
     let max_width = if want >= 640 { o.max_width.min(want) } else { o.max_width };
     let fps = o.fps;
     let (w, h, rc) = tokio::task::spawn_blocking(move || {
@@ -282,6 +292,24 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
     };
+
+    // A client older than the one build.sh left next to us gets the new one.
+    if let Some(zip) = newer_client(build) {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let send = async {
+                let mut s = conn.open_uni().await?;
+                s.write_all(&[4]).await?;
+                s.write_all(&zip).await?;
+                s.finish()?;
+                Ok::<_, anyhow::Error>(())
+            };
+            match send.await {
+                Ok(()) => println!("Клиент {build} обновлён"),
+                Err(e) => eprintln!("Обновление клиента: {e:#}"),
+            }
+        });
+    }
 
     // The pointer is drawn on the client; its shape comes from here.
     let cursor_task = async {
