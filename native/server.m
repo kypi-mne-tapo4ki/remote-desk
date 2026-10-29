@@ -17,13 +17,7 @@ static volatile int g_force_key;
 static CGRect g_bounds;           // the captured display, in global points
 static IOPMAssertionID g_awake;
 static CGDirectDisplayID g_display;
-static volatile int g_changed;    // the display's mode changed: the session starts over at the new size
-
-static void display_changed(CGDirectDisplayID d, CGDisplayChangeSummaryFlags flags, void *ref) {
-    if (d != g_display || (flags & kCGDisplayBeginConfigurationFlag)) return;
-    g_bounds = CGDisplayBounds(d);   // the pointer lands right at once
-    g_changed = 1;
-}
+static CGRect g_start_bounds;     // at the start of the session: a change restarts it at the new size
 
 // ---- Encoding ----
 
@@ -140,11 +134,8 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, rd_fr
     if (!display) return -2;
 
     CGDirectDisplayID did = display.displayID;
-    static BOOL watching;
-    if (!watching) { watching = YES; CGDisplayRegisterReconfigurationCallback(display_changed, NULL); }
     g_display = did;
-    g_changed = 0;
-    g_bounds = CGDisplayBounds(did);
+    g_bounds = g_start_bounds = CGDisplayBounds(did);
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
     size_t w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
     CGDisplayModeRelease(mode);
@@ -208,8 +199,9 @@ void rd_server_stop(void) {
     if (g_awake) { IOPMAssertionRelease(g_awake); g_awake = 0; }
 }
 
+// Polled: a reconfiguration callback needs the main run loop to see the change, and doesn't always.
 int32_t rd_server_changed(void) {
-    return g_changed;
+    return g_display && !CGRectEqualToRect(CGDisplayBounds(g_display), g_start_bounds);
 }
 
 void rd_server_keyframe(void) {
@@ -241,6 +233,7 @@ static const struct { uint16_t code; uint64_t mask; } MODS[] = {
 };
 
 static CGPoint to_point(float x, float y) {
+    if (g_display) g_bounds = CGDisplayBounds(g_display);   // the resolution may have just changed
     x = x < 0 ? 0 : x > 0.9999f ? 0.9999f : x;
     y = y < 0 ? 0 : y > 0.9999f ? 0.9999f : y;
     return CGPointMake(g_bounds.origin.x + x * g_bounds.size.width, g_bounds.origin.y + y * g_bounds.size.height);
