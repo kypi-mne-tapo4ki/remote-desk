@@ -232,7 +232,13 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, uint3
             display = find_display(v);
         }
     }
-    if (!display || !pixel_size(display.displayID, &w, &h)) return -2;
+    if (!display) return -2;
+    // Ours has no CGDisplayMode, only the size ScreenCaptureKit reports (points, 1× here).
+    if (!pixel_size(display.displayID, &w, &h)) {
+        if (!g_virtual) return -2;
+        w = (size_t)display.width;
+        h = (size_t)display.height;
+    }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     CGDirectDisplayID did = display.displayID;
