@@ -19,6 +19,7 @@ extern "C" {
     fn rd_client_offline(msg: *const c_char);
     fn rd_client_online();
     fn rd_client_screen_width() -> u32;
+    fn rd_client_max_pixels() -> u32;
     fn rd_client_screen_points(w: *mut u32, h: *mut u32);
     fn rd_client_wants_reconnect() -> i32;
     fn rd_client_set_size(w: u32, h: u32);
@@ -152,7 +153,7 @@ async fn session(host: &str, keys: &Arc<Keys>, rx: &mut mpsc::UnboundedReceiver<
     let mut hello = keys.auth.to_vec();
     let (mut pw, mut ph) = (0u32, 0u32);
     unsafe { rd_client_screen_points(&mut pw, &mut ph) };
-    for n in [unsafe { rd_client_screen_width() }, pw, ph] {
+    for n in [unsafe { rd_client_screen_width() }, pw, ph, unsafe { rd_client_max_pixels() }] {
         hello.extend_from_slice(&n.to_le_bytes());
     }
     send.write_all(&hello).await?;

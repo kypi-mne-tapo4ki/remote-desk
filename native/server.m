@@ -209,7 +209,7 @@ static SCDisplay *find_display(CGDirectDisplayID want) {
     return display;
 }
 
-int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, uint32_t vw, uint32_t vh,
+int32_t rd_server_start(uint32_t maxWidth, uint32_t maxPixels, uint32_t fps, uint32_t bitrate, uint32_t vw, uint32_t vh,
                         rd_frame_cb cb, uint32_t *outW, uint32_t *outH) {
     if (!CGPreflightScreenCaptureAccess()) {
         CGRequestScreenCaptureAccess();
@@ -245,6 +245,11 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, uint3
     g_display = did;
     g_bounds = g_start_bounds = CGDisplayBounds(did);
     if (w > maxWidth) { h = h * maxWidth / w; w = maxWidth; }
+    if (maxPixels && w * h > maxPixels) {   // what the client's GPU decodes
+        double s = sqrt((double)maxPixels / (double)(w * h));
+        w = (size_t)(w * s);
+        h = (size_t)(h * s);
+    }
     w &= ~(size_t)1; h &= ~(size_t)1;
 
     __block int rc = 0;

@@ -19,7 +19,7 @@ type FrameCb = extern "C" fn(*const u8, usize, i32, *const u8, usize, *const u8,
 extern "C" {
     fn rd_server_check() -> i32;
     fn rd_server_main_loop();
-    fn rd_server_start(max_width: u32, fps: u32, bitrate: u32, vw: u32, vh: u32, cb: FrameCb, w: *mut u32, h: *mut u32) -> i32;
+    fn rd_server_start(max_width: u32, max_pixels: u32, fps: u32, bitrate: u32, vw: u32, vh: u32, cb: FrameCb, w: *mut u32, h: *mut u32) -> i32;
     fn rd_server_stop();
     fn rd_server_keyframe();
     fn rd_server_changed() -> i32;
@@ -195,15 +195,15 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     let mut bitrate = o.max_bitrate / 2;
     // The client says how wide a picture is worth sending (wider only costs it decoding), and its
     // screen's size in points, for the display made when this Mac has no monitor.
-    let mut sizes = [0u8; 12];
+    let mut sizes = [0u8; 16];
     recv.read_exact(&mut sizes).await?;
     let num = |i: usize| u32::from_le_bytes(sizes[i..i + 4].try_into().unwrap());
-    let (want, vw, vh) = (num(0), num(4), num(8));
+    let (want, vw, vh, max_pixels) = (num(0), num(4), num(8), num(12));
     let max_width = if want >= 640 { o.max_width.min(want) } else { o.max_width };
     let fps = o.fps;
     let (w, h, rc) = tokio::task::spawn_blocking(move || {
         let (mut w, mut h) = (0u32, 0u32);
-        let rc = unsafe { rd_server_start(max_width, fps, bitrate, vw, vh, on_frame, &mut w, &mut h) };
+        let rc = unsafe { rd_server_start(max_width, max_pixels, fps, bitrate, vw, vh, on_frame, &mut w, &mut h) };
         (w, h, rc)
     })
     .await?;

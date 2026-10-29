@@ -405,9 +405,14 @@ uint32_t rd_client_screen_width(void) {
         for (NSScreen *s in NSScreen.screens) w = MAX(w, s.frame.size.width * s.backingScaleFactor);
         sharp = sharp_now();
     });
-    NSInteger hw = [[NSUserDefaults standardUserDefaults] integerForKey:@"hwMaxWidth"];
-    if (!sharp && hw > 0 && w > hw) w = hw;
     return (uint32_t)w;
+}
+
+// The most pixels the GPU decoded (0: no limit known), unless full sharpness is on now.
+uint32_t rd_client_max_pixels(void) {
+    __block BOOL sharp = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{ sharp = sharp_now(); });
+    return sharp ? 0 : (uint32_t)[[NSUserDefaults standardUserDefaults] integerForKey:@"hwMaxPixels"];
 }
 
 // This Mac's screen in points: the size of the display the server makes when it has no monitor.
@@ -501,13 +506,16 @@ static BOOL make_decoder(CMVideoFormatDescriptionRef fmt) {
         st = VTDecompressionSessionCreate(NULL, fmt, NULL, (__bridge CFDictionaryRef)out, &cb, &g_dec);
         if (st != noErr) return NO;
         set_decoder([NSString stringWithFormat:@" · процессор (%d)", (int)hwErr]);
-        // Older GPUs (a MacBook Pro 2015's) decode H.264 only up to 1920×1080: software decoding
-        // above that costs a core and the battery, so remember the limit and ask for it.
+        // Older GPUs (a MacBook Pro 2015's) decode H.264 only up to 1920×1080 worth of pixels
+        // (1920×1200 is already too many): software decoding costs a core and the battery, so
+        // remember a smaller area and ask for it.
         CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
+        uint32_t area = (uint32_t)dim.width * (uint32_t)dim.height;
         __block BOOL sharp = NO;
         dispatch_sync(dispatch_get_main_queue(), ^{ sharp = sharp_now(); });
-        if (dim.width > 1920 && !sharp) {
-            [[NSUserDefaults standardUserDefaults] setInteger:1920 forKey:@"hwMaxWidth"];
+        if (!sharp && area > 1280 * 720) {
+            uint32_t limit = area > 1920 * 1080 ? 1920 * 1080 : area * 8 / 10;
+            [[NSUserDefaults standardUserDefaults] setInteger:limit forKey:@"hwMaxPixels"];
             g_reconnect = 1;
         }
     }
