@@ -22,6 +22,7 @@ extern "C" {
     fn rd_server_start(max_width: u32, fps: u32, bitrate: u32, cb: FrameCb, w: *mut u32, h: *mut u32) -> i32;
     fn rd_server_stop();
     fn rd_server_keyframe();
+    fn rd_server_changed() -> i32;
     fn rd_server_set_bitrate(bps: u32);
     fn rd_server_inject(ev: *const u8);
 }
@@ -242,6 +243,9 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
         let mut last = DROPS.load(Relaxed);
         loop {
             tick.tick().await;
+            if unsafe { rd_server_changed() } != 0 {
+                return;
+            }
             let d = DROPS.load(Relaxed);
             let old = bitrate;
             if d != last {
@@ -264,7 +268,11 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
     tokio::select! {
         r = video_task => r,
         r = input_task => r,
-        _ = rate_task => Ok(()),
+        _ = rate_task => {
+            // The display's mode changed: close, and the client comes back at the new size.
+            conn.close(1u32.into(), b"display changed");
+            bail!("разрешение экрана изменилось")
+        }
         e = conn.closed() => Err(e.into()),
     }
 }

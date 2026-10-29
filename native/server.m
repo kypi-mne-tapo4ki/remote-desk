@@ -16,6 +16,14 @@ static CVPixelBufferRef g_last;   // re-encoded when a keyframe is needed and th
 static volatile int g_force_key;
 static CGRect g_bounds;           // the captured display, in global points
 static IOPMAssertionID g_awake;
+static CGDirectDisplayID g_display;
+static volatile int g_changed;    // the display's mode changed: the session starts over at the new size
+
+static void display_changed(CGDirectDisplayID d, CGDisplayChangeSummaryFlags flags, void *ref) {
+    if (d != g_display || (flags & kCGDisplayBeginConfigurationFlag)) return;
+    g_bounds = CGDisplayBounds(d);   // the pointer lands right at once
+    g_changed = 1;
+}
 
 // ---- Encoding ----
 
@@ -132,6 +140,10 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t fps, uint32_t bitrate, rd_fr
     if (!display) return -2;
 
     CGDirectDisplayID did = display.displayID;
+    static BOOL watching;
+    if (!watching) { watching = YES; CGDisplayRegisterReconfigurationCallback(display_changed, NULL); }
+    g_display = did;
+    g_changed = 0;
     g_bounds = CGDisplayBounds(did);
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
     size_t w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
@@ -194,6 +206,10 @@ void rd_server_stop(void) {
         if (g_last) { CVPixelBufferRelease(g_last); g_last = NULL; }
     });
     if (g_awake) { IOPMAssertionRelease(g_awake); g_awake = 0; }
+}
+
+int32_t rd_server_changed(void) {
+    return g_changed;
 }
 
 void rd_server_keyframe(void) {
