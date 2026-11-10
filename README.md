@@ -37,15 +37,8 @@
 
 ## 1. Tailscale на обоих Mac
 
-Установите Tailscale на оба Mac и войдите **в один и тот же аккаунт**.
-
-- **macOS 13 и новее:** приложение с [tailscale.com/download](https://tailscale.com/download) или
-  `brew install --cask tailscale-app`, затем вход через значок в строке меню.
-- **macOS 12 (Monterey):** приложение там больше не работает. Используйте версию без интерфейса,
-  см. [«Tailscale на macOS 12»](#tailscale-на-macos-12).
-
-В меню Tailscale должны быть видны оба Mac. Запомните адрес Mac, которым будете управлять
-(`100.x.y.z`): он понадобится клиенту.
+Установите [Tailscale](https://tailscale.com/download) на оба Mac и войдите в один и тот же
+аккаунт. Запомните адрес Mac, которым будете управлять (`100.x.y.z`): он понадобится клиенту.
 
 ## 2. Сборка
 
@@ -106,45 +99,11 @@
    ```bash
    xattr -cr ~/RemoteDesk.app
    ```
-3. Откройте его и введите адрес сервера в Tailscale (`100.x.y.z`, или имя, если работает
-   MagicDNS) и ключ подключения. Оба запоминаются.
+3. Откройте его и введите адрес сервера в Tailscale (`100.x.y.z` или его имя) и ключ
+   подключения. Оба запоминаются.
 
 Дальше клиент обновляется сам: после `./build.sh` на сервере новая версия придёт при следующем
 подключении.
-
-## Tailscale на macOS 12
-
-Новые версии Tailscale собираются Go 1.27, а он не поддерживает macOS 12. Последняя версия, которая
-там работает, — 1.102.5 на Go 1.26. Собрать её можно на любом Mac, где есть Go (нужную версию
-он скачает сам):
-
-```bash
-mkdir -p ~/tailscale-monterey && cd ~/tailscale-monterey
-GOTOOLCHAIN=go1.26.10 GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 GOBIN=$PWD \
-    go install tailscale.com/cmd/tailscale@v1.102.5 tailscale.com/cmd/tailscaled@v1.102.5
-```
-
-`GOARCH=amd64` — для Intel, для Apple Silicon `arm64`.
-
-Перенесите `tailscale` и `tailscaled` на Mac с macOS 12, в домашнюю папку, и выполните там:
-
-```bash
-xattr -c tailscale tailscaled
-sudo mkdir -p /usr/local/bin && sudo cp tailscale tailscaled /usr/local/bin/
-sudo /usr/local/bin/tailscaled install-system-daemon
-/usr/local/bin/tailscale up
-```
-
-Последняя команда покажет ссылку для входа. Служба запускается сама после перезагрузки. Если
-`install-system-daemon` ответит ошибкой `launchctl`, запустите службу так:
-
-```bash
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.tailscale.tailscaled.plist
-```
-
-В версии 1.102.5 не исправлены уязвимости TS-2026-014–017. Они касаются только Tailscale SSH и
-Tailscale Serve: не включайте их на этом Mac. MagicDNS в системе у неё тоже нет, поэтому в клиенте
-указывайте адрес `100.x.y.z`, а не имя.
 
 ## Если что-то не работает
 
