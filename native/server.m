@@ -159,7 +159,9 @@ static void audio_out(CMSampleBufferRef sb) {
 
 @implementation RDOutput
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
-    if (type == SCStreamOutputTypeAudio) { audio_out(sb); return; }
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) { audio_out(sb); return; }
+    }
     if (type != SCStreamOutputTypeScreen) return;
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     if (!atts || CFArrayGetCount(atts) == 0) return;
@@ -311,10 +313,12 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t maxPixels, uint32_t fps, uin
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     cfg.showsCursor = NO;   // the client draws its own cursor, without the round trip
     cfg.queueDepth = 5;
-    cfg.capturesAudio = YES;   // the whole Mac's sound, but not ours
-    cfg.excludesCurrentProcessAudio = YES;
-    cfg.sampleRate = 48000;
-    cfg.channelCount = 2;
+    if (@available(macOS 13.0, *)) {   // sound capture came with macOS 13: before it, picture only
+        cfg.capturesAudio = YES;   // the whole Mac's sound, but not ours
+        cfg.excludesCurrentProcessAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+    }
 
     g_cb = cb;
     g_force_key = 1;
@@ -322,8 +326,10 @@ int32_t rd_server_start(uint32_t maxWidth, uint32_t maxPixels, uint32_t fps, uin
     g_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:g_output];
     NSError *err = nil;
     if (!g_audio_queue) g_audio_queue = dispatch_queue_create("remote-desk.audio", DISPATCH_QUEUE_SERIAL);
-    if (![g_stream addStreamOutput:g_output type:SCStreamOutputTypeAudio sampleHandlerQueue:g_audio_queue error:&err])
-        NSLog(@"remote-desk: no sound: %@", err);
+    if (@available(macOS 13.0, *)) {
+        if (![g_stream addStreamOutput:g_output type:SCStreamOutputTypeAudio sampleHandlerQueue:g_audio_queue error:&err])
+            NSLog(@"remote-desk: no sound: %@", err);
+    }
     if (![g_stream addStreamOutput:g_output type:SCStreamOutputTypeScreen sampleHandlerQueue:g_queue error:&err]) {
         NSLog(@"remote-desk: %@", err);
         return -4;

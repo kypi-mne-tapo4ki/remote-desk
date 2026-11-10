@@ -4,11 +4,13 @@
 //! - The client opens a bidirectional stream and sends its 32-byte proof (`keys`)
 //!   and `u32 width wanted, u32 screen width, u32 screen height` (points, for a virtual display),
 //!   `u32 most pixels` (what its GPU decodes; 0 for no limit), `u32 build` (0 when not an app).
-//! - A newer client, server to client, the same way: `u8 4`, the app zipped. The server answers
-//!   `u8 ok (1; 0 wrong key, 2 no picture), u32 width, u32 height`; then the client sends 32-byte input events (`native/rd.h`).
+//!   The server answers `u8 ok (1; 0 wrong key, 2 no picture), u32 width, u32 height`; then the
+//!   client sends 32-byte input events (`native/rd.h`).
 //! - The server opens a unidirectional stream of frames: `u8 1, u32 len, payload`, where payload is
 //!   `u8 key, u16 sps_len, sps, u16 pps_len, pps, AVCC data`.
 //! - Clipboard, both ways: one more unidirectional stream per copy, `u8 kind (1 text, 2 PNG), data`.
+//! - A newer client, server to client, the same way: `u8 4`, the app zipped.
+//! - Sound, server to client: QUIC datagrams (`AUDIO_FRAMES`).
 //! - The pointer's shape, server to client, the same way: `u8 3, f32 hot x, hot y, width, height`
 //!   (points), PNG.
 //! - Files, both ways: `u8 5, u8 why (1 copied, 2 dropped), u64 size`, the files zipped by ditto.
