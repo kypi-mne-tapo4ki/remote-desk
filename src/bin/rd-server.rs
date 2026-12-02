@@ -27,6 +27,7 @@ extern "C" {
     fn rd_server_cursor(png: *mut *mut u8, len: *mut usize, hx: *mut f32, hy: *mut f32, w: *mut f32, h: *mut f32) -> i32;
     fn rd_server_set_bitrate(bps: u32);
     fn rd_server_set_fps(fps: u32);
+    fn rd_server_set_colors(level: i32);
     fn rd_server_inject(ev: *const u8);
 }
 
@@ -294,16 +295,21 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
         Ok::<_, anyhow::Error>(())
     };
 
-    // A slow link costs smoothness before sharpness: when frames are dropped, fewer frames per
-    // second first (each keeps its bits, so letters stay readable), the bitrate only at the
-    // bottom. While nothing is dropped, both come back, the frame rate first.
-    const STEPS: [u32; 6] = [60, 30, 20, 15, 10, 5];
-    unsafe { rd_server_set_fps(fps) };
+    // A slow link costs smoothness and colors before sharpness. When frames are dropped, one step
+    // down: fewer frames per second (each keeps its bits, so letters stay readable), then fewer
+    // colors (flat areas cost next to nothing, edges stay); the bitrate only at the bottom.
+    // While nothing is dropped, one step back up every 3 seconds.
+    const STEPS: [(u32, i32); 8] = [(60, 0), (30, 0), (20, 0), (15, 0), (15, 1), (10, 1), (10, 2), (5, 2)];
+    let apply = |i: usize| unsafe {
+        rd_server_set_fps(STEPS[i].0.min(fps));
+        rd_server_set_colors(STEPS[i].1);
+    };
     let rate_task = async {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut clean = 0;
         let mut last = DROPS.load(Relaxed);
-        let mut step = STEPS.iter().position(|&s| s <= fps).unwrap_or(0);
+        let mut step = STEPS.iter().position(|&(f, _)| f <= fps).unwrap_or(0);
+        apply(step);
         loop {
             tick.tick().await;
             if unsafe { rd_server_changed() } != 0 {
@@ -322,7 +328,7 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
                 clean += 1;
                 if clean >= 3 {
                     clean = 0;
-                    if STEPS[step] < fps && step > 0 {
+                    if step > 0 {
                         step -= 1;
                     } else {
                         bitrate = (bitrate as f64 * 1.15) as u32;
@@ -334,7 +340,7 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
                 unsafe { rd_server_set_bitrate(bitrate) };
             }
             if step != old_step {
-                unsafe { rd_server_set_fps(STEPS[step].min(fps)) };
+                apply(step);
             }
             last = d;
         }

@@ -5,6 +5,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <Accelerate/Accelerate.h>
 #include "rd.h"
 
 static rd_frame_cb g_cb;
@@ -15,6 +16,7 @@ static VTCompressionSessionRef g_enc;
 static SCStream *g_stream;
 static id g_output;
 static CVPixelBufferRef g_last;   // re-encoded when a keyframe is needed and the screen is still
+static CVPixelBufferRef g_raw;    // the same frame as captured, before fewer colors
 static volatile int g_force_key;
 static CGRect g_bounds;           // the captured display, in global points
 static IOPMAssertionID g_awake;
@@ -194,6 +196,85 @@ static void audio_out(CMSampleBufferRef sb) {
 @interface RDOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 
+// ---- Fewer colors on a slow link ----
+// Near shades become one: gradients turn to steps, but the edges between colors, letters among
+// them, stay sharp, and flat areas cost the encoder next to nothing. No dithering: noise is what
+// costs the most to send.
+
+static volatile int g_colors;           // 0: all, 1: fewer, 2: few
+static uint8_t g_luma[3][256], g_chroma[3][256];
+static CVPixelBufferPoolRef g_pool;
+
+static void make_tables(void) {
+    static const int lumaLevels[3] = {0, 32, 16}, chromaLevels[3] = {0, 16, 8};
+    for (int lv = 0; lv < 3; lv++)
+        for (int v = 0; v < 256; v++) {
+            if (!lv) { g_luma[lv][v] = g_chroma[lv][v] = (uint8_t)v; continue; }
+            // Video range: luma 16-235 (black and white stay exact), chroma 16-240 around 128 (greys stay grey).
+            double steps = lumaLevels[lv] - 1, y = v < 16 ? 16 : v > 235 ? 235 : v;
+            g_luma[lv][v] = (uint8_t)lround(16 + round((y - 16) * steps / 219) * 219 / steps);
+            double step = 224.0 / (chromaLevels[lv] - 1), c = v < 16 ? 16 : v > 240 ? 240 : v;
+            double q = 128 + round((c - 128) / step) * step;
+            g_chroma[lv][v] = (uint8_t)(q < 16 ? 16 : q > 240 ? 240 : q);
+        }
+}
+
+static void plane_lookup(CVPixelBufferRef src, CVPixelBufferRef dst, size_t p, const uint8_t *table) {
+    vImage_Buffer s = {CVPixelBufferGetBaseAddressOfPlane(src, p), CVPixelBufferGetHeightOfPlane(src, p),
+                       CVPixelBufferGetWidthOfPlane(src, p) * (p ? 2 : 1), CVPixelBufferGetBytesPerRowOfPlane(src, p)};
+    vImage_Buffer d = {CVPixelBufferGetBaseAddressOfPlane(dst, p), s.height, s.width, CVPixelBufferGetBytesPerRowOfPlane(dst, p)};
+    vImageTableLookUp_Planar8(&s, &d, table, kvImageNoFlags);
+}
+
+// The frame to encode: as captured, or with fewer colors (a new buffer the caller releases).
+static CVPixelBufferRef with_colors(CVPixelBufferRef src) {
+    int lv = g_colors;
+    if (!lv || CVPixelBufferGetPlaneCount(src) != 2) return CVPixelBufferRetain(src);
+    if (!g_pool) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ make_tables(); });
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(CVPixelBufferGetPixelFormatType(src)),
+            (__bridge NSString *)kCVPixelBufferWidthKey: @(CVPixelBufferGetWidth(src)),
+            (__bridge NSString *)kCVPixelBufferHeightKey: @(CVPixelBufferGetHeight(src)),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        };
+        CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &g_pool);
+    }
+    CVPixelBufferRef dst = NULL;
+    if (!g_pool || CVPixelBufferPoolCreatePixelBuffer(NULL, g_pool, &dst) != kCVReturnSuccess) return CVPixelBufferRetain(src);
+    CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(dst, 0);
+    plane_lookup(src, dst, 0, g_luma[lv]);
+    plane_lookup(src, dst, 1, g_chroma[lv]);
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    CVBufferPropagateAttachments(src, dst);
+    return dst;
+}
+
+// A captured frame becomes the one to send (and to send again when the screen is still).
+static void take_frame(CVPixelBufferRef raw) {
+    CVPixelBufferRetain(raw);
+    if (g_raw) CVPixelBufferRelease(g_raw);
+    g_raw = raw;
+    CVPixelBufferRef pb = with_colors(raw);
+    if (g_last) CVPixelBufferRelease(g_last);
+    g_last = pb;
+}
+
+void rd_server_set_colors(int32_t level) {
+    if (level < 0 || level > 2 || level == g_colors) return;
+    g_colors = level;
+    // A still screen would keep the old colors: redo its frame now.
+    if (g_queue) dispatch_async(g_queue, ^{
+        if (!g_raw) return;
+        take_frame(g_raw);
+        encode(g_last);
+        refine_later();
+    });
+}
+
 @implementation RDOutput
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
     if (type == SCStreamOutputTypeAudio) { audio_out(sb); return; }
@@ -205,10 +286,8 @@ static void audio_out(CMSampleBufferRef sb) {
     if (!status || status.integerValue != SCFrameStatusComplete) return;   // idle: the screen didn't change
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
-    CVPixelBufferRetain(pb);
-    if (g_last) CVPixelBufferRelease(g_last);
-    g_last = pb;
-    encode_paced(pb);
+    take_frame(pb);
+    encode_paced(g_last);
     refine_later();
 }
 
@@ -403,6 +482,8 @@ void rd_server_stop(void) {
             g_enc = NULL;
         }
         if (g_last) { CVPixelBufferRelease(g_last); g_last = NULL; }
+        if (g_raw) { CVPixelBufferRelease(g_raw); g_raw = NULL; }
+        if (g_pool) { CVPixelBufferPoolRelease(g_pool); g_pool = NULL; }   // the next session may be another size
     });
     if (g_awake) { IOPMAssertionRelease(g_awake); g_awake = 0; }
     g_virtual = nil;   // gone with its last reference
