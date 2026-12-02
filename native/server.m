@@ -77,9 +77,46 @@ static int make_encoder(int w, int h, int fps, int bitrate) {
     set_prop(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@60);
     set_prop(kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
     set_prop(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bitrate));
+    // Text must stay readable: rather than blur a frame past this, the encoder drops frames.
+    // (H.264 QP runs 0 to 51; small text starts to smear in the mid 30s.)
+    set_prop(kVTCompressionPropertyKey_MaxAllowedFrameQP, (__bridge CFNumberRef)@32);
     g_bitrate = (uint32_t)bitrate;
     VTCompressionSessionPrepareToEncodeFrames(g_enc);
     return 0;
+}
+
+// Frames per second the link takes now (rd-server lowers it on a slow link): a frame sooner
+// than that waits, and the newest one goes out at the next slot.
+static volatile uint32_t g_fps_cap = 60;
+static double g_last_sent;   // host seconds
+static BOOL g_catch_up;      // a frame waits for its slot
+
+static double now_s(void) {
+    return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
+}
+
+static void encode(CVPixelBufferRef pb);
+
+// Encodes this frame now, or the newest frame at the next slot the frame rate allows.
+static void encode_paced(CVPixelBufferRef pb) {
+    double gap = 1.0 / (g_fps_cap ?: 60), wait = g_last_sent + gap - now_s();
+    if (wait <= 0.002) {
+        g_last_sent = now_s();
+        encode(pb);
+        return;
+    }
+    if (g_catch_up) return;
+    g_catch_up = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), g_queue, ^{
+        g_catch_up = NO;
+        if (!g_last) return;
+        g_last_sent = now_s();
+        encode(g_last);
+    });
+}
+
+void rd_server_set_fps(uint32_t fps) {
+    g_fps_cap = fps;
 }
 
 static void encode(CVPixelBufferRef pb) {
@@ -171,7 +208,7 @@ static void audio_out(CMSampleBufferRef sb) {
     CVPixelBufferRetain(pb);
     if (g_last) CVPixelBufferRelease(g_last);
     g_last = pb;
-    encode(pb);
+    encode_paced(pb);
     refine_later();
 }
 

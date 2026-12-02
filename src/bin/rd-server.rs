@@ -26,6 +26,7 @@ extern "C" {
     fn rd_server_set_audio(cb: extern "C" fn(*const i16, usize));
     fn rd_server_cursor(png: *mut *mut u8, len: *mut usize, hx: *mut f32, hy: *mut f32, w: *mut f32, h: *mut f32) -> i32;
     fn rd_server_set_bitrate(bps: u32);
+    fn rd_server_set_fps(fps: u32);
     fn rd_server_inject(ev: *const u8);
 }
 
@@ -293,30 +294,47 @@ async fn serve(conn: quinn::Connection, auth: &[u8; 32], o: &Opts) -> Result<()>
         Ok::<_, anyhow::Error>(())
     };
 
-    // Lower the bitrate when frames are dropped, raise it back slowly while they aren't.
+    // A slow link costs smoothness before sharpness: when frames are dropped, fewer frames per
+    // second first (each keeps its bits, so letters stay readable), the bitrate only at the
+    // bottom. While nothing is dropped, both come back, the frame rate first.
+    const STEPS: [u32; 6] = [60, 30, 20, 15, 10, 5];
+    unsafe { rd_server_set_fps(fps) };
     let rate_task = async {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut clean = 0;
         let mut last = DROPS.load(Relaxed);
+        let mut step = STEPS.iter().position(|&s| s <= fps).unwrap_or(0);
         loop {
             tick.tick().await;
             if unsafe { rd_server_changed() } != 0 {
                 return;
             }
             let d = DROPS.load(Relaxed);
-            let old = bitrate;
+            let (old_rate, old_step) = (bitrate, step);
             if d != last {
-                bitrate = (bitrate as f64 * 0.7) as u32;
                 clean = 0;
+                if step + 1 < STEPS.len() {
+                    step += 1;
+                } else {
+                    bitrate = (bitrate as f64 * 0.7) as u32;
+                }
             } else {
                 clean += 1;
                 if clean >= 3 {
-                    bitrate = (bitrate as f64 * 1.15) as u32;
+                    clean = 0;
+                    if STEPS[step] < fps && step > 0 {
+                        step -= 1;
+                    } else {
+                        bitrate = (bitrate as f64 * 1.15) as u32;
+                    }
                 }
             }
             bitrate = bitrate.clamp(1_500_000, o.max_bitrate);
-            if bitrate != old {
+            if bitrate != old_rate {
                 unsafe { rd_server_set_bitrate(bitrate) };
+            }
+            if step != old_step {
+                unsafe { rd_server_set_fps(STEPS[step].min(fps)) };
             }
             last = d;
         }
